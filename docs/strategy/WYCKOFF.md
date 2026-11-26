@@ -231,7 +231,7 @@ HTTP API：
 Spring 后续状态为 HARD_INVALIDATION 49.09%、TEST_TIMEOUT 2.66%、TEST_REJECTED 32.76%、
 NO_FOLLOW_THROUGH 1.02%、CONFIRMED 14.48%。这支持“Test 降低风险”的研究方向，但不能证明可直接交易：
 保守 Spring 虽然在 T+5/T+20 平均超额为正，正收益率仍低于 50%，且本报告未计手续费、滑点、涨跌停和停牌。
-因此四类 V2 Entry 均继续保持研究诊断，**不接入正式 L1–L3/L4**。
+该历史回测报告形成时，四类 V2 Entry 均保持研究诊断。当前正式漏斗已把 L1 当日新检测或新确认的 Spring/SOS/LPS 事件与 L3 并集纳入候选；这属于后续选股规则变更，不能把上述回测结果直接当成新规则的绩效验证。
 
 #### Historical L3 与 Legacy LPS 的数据前提
 
@@ -242,8 +242,7 @@ NO_FOLLOW_THROUGH 1.02%、CONFIRMED 14.48%。这支持“Test 降低风险”的
 概念成员和当日可得元数据，再以每个信号日调用当日 L1/L2/L3 重放，最后才比较 ALL MARKET + V2 与
 HISTORICAL L3 + V2，以及 Legacy LPS 与 V2 `LPS_CONFIRMED`。这不是参数问题，故本次没有修改任何阈值。
 
-结果行中的 `wyckoff_signals` 现在只放 V2 实际 Entry；`SPRING_DETECTED`、`WAIT_TEST`、
-`LPS_CANDIDATE` 等结构状态不再显示为结果表的“信号”。其中 `spring_aggressive` 是绿色/红色买点
+结果行中的 `wyckoff_signals` 只放 V2 实际 Entry；另由 `wyckoff_v2_events` 显示当日 Spring/SOS/LPS 候选或确认标签，方便辨认 L1 信号入选来源，不能把候选标签理解为确认买点。其中 `spring_aggressive` 是绿色/红色买点
 之外的中性“Spring 预警（未确认）”，用于建立观察池；它不会出现在“仅看确认买点”筛选中。该筛选
 仅保留 `spring_standard`、`spring_conservative` 和 `lps_standard`。旧 L4 形态触发保存在
 `wyckoff_legacy_signals`。同时提供 `wyckoff_v2_entries`、`wyckoff_v2_events` 和

@@ -4,6 +4,23 @@ import numpy as np
 import pandas as pd
 
 from app.wyckoff.v2 import WyckoffV2Config, analyze_wyckoff_v2
+from app.wyckoff.v2.models import TradingRangeSnapshot, WyckoffEvent, WyckoffV2Analysis
+
+
+def test_latest_payload_includes_new_confirmation_but_not_stale_event() -> None:
+    range_snapshot = TradingRangeSnapshot(
+        range_id="r", support=9.0, resistance=11.0, creek=11.0,
+        window_start="2026-01-01", window_end="2026-02-01", established_at="2026-02-02",
+        atr=1.0, width_atr=2.0, width_pct=0.2, tolerance=0.1,
+        support_tests=2, resistance_tests=2, quality=0.8,
+    )
+    events = (
+        WyckoffEvent("old", "000001.SZ", "SOS", "r", "SOS_CONFIRMED", "2026-02-03", range_snapshot, confirmed_at="2026-02-04"),
+        WyckoffEvent("stale", "000001.SZ", "LPS", "r", "LPS_CANDIDATE", "2026-02-02", range_snapshot),
+    )
+    payload = WyckoffV2Analysis("000001.SZ", events, (), {}).latest_payload("2026-02-04")
+
+    assert [event["event_id"] for event in payload["events"]] == ["old"]
 
 
 def _range_frame() -> pd.DataFrame:
@@ -164,6 +181,8 @@ def test_spring_freezes_research_features_without_turning_them_into_filters() ->
     assert spring.research["spring_penetration_atr"] > 0
     assert spring.research["spring_reclaim_atr"] > 0
     assert spring.research["background"] in {"BACKGROUND_DOWN", "BACKGROUND_SIDEWAYS", "BACKGROUND_UP"}
+    payload = analysis.latest_payload(str(frame["date"].iloc[-1].date()))
+    assert "selected_window" not in payload["events"][0]["range_snapshot"]
 
 
 def test_lps_diagnostics_expose_the_classic_funnel() -> None:

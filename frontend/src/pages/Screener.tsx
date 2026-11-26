@@ -64,6 +64,9 @@ function RightSideCandidateSummary({ result }: { result: ScreenerResult }) {
   const vpCoverageLimit = numericEvidence(evidence.vp_research_coverage_limit)
   const vpCoverageCount = numericEvidence(evidence.vp_research_coverage_count)
   const sourceCount = numericEvidence(evidence.all_wyckoff_candidate_count)
+  const v2Snapshot = ((evidence.wyckoff_snapshot as Record<string, unknown> | undefined)?.v2 ?? {}) as Record<string, unknown>
+  const v2SignalCount = numericEvidence(v2Snapshot.signal_count)
+  const v2SignalOnlyCount = numericEvidence(v2Snapshot.signal_only_count)
   const researchTriggerCount = numericEvidence(evidence.wyckoff_research_trigger_count)
   const shortTermVp = evidence.vp_profile === 'VP5'
   const distribution = shortTermVp ? evidence.vp5_quality_distribution : evidence.risk_distribution
@@ -83,16 +86,17 @@ function RightSideCandidateSummary({ result }: { result: ScreenerResult }) {
       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
         <div>
           <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-            <span>Wyckoff 正式候选池</span>
+            <span>Wyckoff 股票筛选引擎 · 正式候选池</span>
             {vpCoverageLimit != null && <span className="rounded-full bg-accent/10 px-2 py-0.5 text-xs text-accent">{shortTermVp ? 'VP5 短线观察' : '旧版 VP20/VP60'} · 研究覆盖 {vpCoverageCount ?? 0}/{vpCoverageLimit}</span>}
           </div>
           <p className="mt-1 text-xs text-muted">
-            {sourceCount != null ? `L3 正式候选 ${sourceCount} 只` : ''}
+            {sourceCount != null ? `L3 候选 ${sourceCount} 只` : ''}
+            {v2SignalCount != null ? `；L1 当日 V2 信号 ${v2SignalCount} 只，其中仅 V2 入选 ${v2SignalOnlyCount ?? 0} 只` : ''}
             {researchTriggerCount != null ? `；L4 研究触发 ${researchTriggerCount} 只（不构成交易信号）` : ''}
             {(sourceCount != null || researchTriggerCount != null) ? ' → ' : ''}
             {shortTermVp
-              ? '正式入选仅由 L3 与基础过滤决定。研究分数保持原有顺序；VP5 展示最近五个交易日的分钟成交位置，不参与筛选、风险评分或排序。'
-              : '正式入选仅由 L3 与基础过滤决定。Legacy StrengthScore 仅作未验证的研究排序；Sector/RS 仅供展示与消融研究；此归档使用旧版 VP20/VP60 风险路由。重新执行可生成 VP5 观察。'}
+              ? '正式入选由 L3 与 L1 当日 Spring/SOS/LPS 信号合并，再应用基础过滤。研究分数与 VP5 不参与入选。'
+              : '此归档沿用旧版 L3 入选与 VP20/VP60 研究路由。重新执行可生成 L1 信号合并及 VP5 观察。'}
           </p>
         </div>
         <span className="text-xs text-muted">候选：{result.total}</span>

@@ -25,7 +25,7 @@
 - `backend/app/custom/chanlun.py::find_latest_daily_buy_points` / `filter_daily_czsc_buy_points`：全市场日线筛选复用同一 B/S signal 与笔锚点；仅比较最后两根已收盘日K的可见 signal，返回新确认 B1/B2/B3。
 - `backend/app/custom/chanlun.py::_find_daily_buy_sell_points`：个股日线图按 signal 与笔锚点全历史去重，只绘制同一结构事件的首次确认 marker。
 - `backend/app/strategy/builtin/czsc_daily_buy_point.py`：策略注册入口，声明 250 根日线历史并委托上述筛选函数；不读取分钟数据。
-- `backend/app/strategy/engine.py::_run_wyckoff_funnel`：在 Wyckoff L3 结果生成后，仅对这些候选调用 `filter_daily_czsc_buy_points` 并附加 B 点字段；`frontend/src/pages/Screener.tsx` 的开关据此二次过滤。
+- `backend/app/strategy/engine.py::_run_wyckoff_funnel`：Wyckoff 漏斗内 CZSC B 点计算现已暂时停用，结果行保留空的兼容字段；独立 CZSC 策略与个股详情仍调用对应函数。
 
 调用：TSP repository → `_validate_and_standardize` → `format_standard_kline` → 日线 `CZSC` 或分钟 `BarGenerator`/`CzscSignals` → DTO → ECharts。`CzscTrader` 未使用：项目不做自动交易。
 

@@ -58,21 +58,32 @@ export function getSignals(r: Record<string, any>): Signal[] {
   const builtin = SIGNAL_FIELDS
     .filter(([key]) => r[key])
     .map(([, label, type]) => ({ label, type }))
-  // v2 仅把独立状态机产生的实际 Entry 放进该字段；旧 L4 形态触发
-  // 仍保留在 wyckoff_legacy_signals 作对照，避免把观察事件误显示为买点。
+  // wyckoff_signals holds V2 entries; event badges below separately show
+  // today's candidate/confirmation state. Legacy L4 observations stay apart.
   const rawWyckoff = Array.isArray(r.wyckoff_signals)
     ? r.wyckoff_signals
     : r.wyckoff_trigger ? [r.wyckoff_trigger] : []
   const wyckoff = [...new Set(rawWyckoff.map((item: unknown) => String(item).toLowerCase()))]
     .map(trigger => WYCKOFF_SIGNAL_LABELS[trigger])
     .filter((signal): signal is Signal => !!signal)
+  const v2Events = (Array.isArray(r.wyckoff_v2_events) ? r.wyckoff_v2_events : [])
+    .filter((event: any) => event && typeof event.event_type === 'string')
+    .map((event: any): Signal | null => {
+      const eventType = String(event.event_type)
+      if (!['SOS', 'LPS', 'LPS_SHALLOW'].includes(eventType) && !eventType.startsWith('SPRING_')) return null
+      if (['HARD_INVALIDATION', 'TEST_TIMEOUT', 'TEST_REJECTED', 'NO_FOLLOW_THROUGH', 'SOS_FAILED', 'LPS_FAILED'].includes(String(event.state))) return null
+      const confirmed = String(event.state).includes('CONFIRMED') || event.state === 'TEST_VALID'
+      const label = eventType === 'LPS_SHALLOW' ? 'LPS 浅回踩' : eventType.startsWith('SPRING_') ? 'Spring' : eventType
+      return { label: `Wyckoff ${label} · ${confirmed ? '确认' : '候选'}`, type: confirmed ? 'bull' : 'neutral' }
+    })
+    .filter((signal: Signal | null): signal is Signal => signal !== null)
   const czsc = [...new Set(
     (Array.isArray(r.czsc_buy_types) ? r.czsc_buy_types : [])
       .map((item: unknown) => String(item)),
   )]
     .map(pointType => CZSC_BUY_POINT_LABELS[pointType])
     .filter((signal): signal is Signal => !!signal)
-  return [...czsc, ...wyckoff, ...builtin]
+  return [...czsc, ...v2Events, ...wyckoff, ...builtin]
 }
 
 /** 信号类型 → tailwind 颜色类 */

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import Any
 
 import pandas as pd
@@ -14,7 +14,11 @@ from app.wyckoff.v2.entry_policy import entry_from_event
 from app.wyckoff.v2.event_detector import evr_candidate, sos_candidate, spring_candidate
 from app.wyckoff.v2.features import clv, median_volume_before, numeric, prepare_ohlcv
 from app.wyckoff.v2.models import EntrySignal, TradingRangeSnapshot, WyckoffEvent, WyckoffV2Analysis
-from app.wyckoff.v2.range_engine import identify_range_before, prepare_range_inputs
+from app.wyckoff.v2.range_engine import (
+    identify_range_before,
+    prepare_range_inputs,
+    scan_adaptive_ranges,
+)
 from app.wyckoff.v2.research_features import finite_research, spring_snapshot, test_snapshot
 from app.wyckoff.v2.state_machine import is_terminal
 
@@ -92,10 +96,16 @@ def _identify_range_id(
     symbol: str,
     current: TradingRangeSnapshot,
     known_ranges: list[TradingRangeSnapshot],
+    *,
+    update_match: bool = False,
 ) -> TradingRangeSnapshot:
-    for previous in reversed(known_ranges):
+    for position in range(len(known_ranges) - 1, -1, -1):
+        previous = known_ranges[position]
         if _ranges_match(current, previous):
-            return replace(current, range_id=previous.range_id)
+            identified = replace(current, range_id=previous.range_id)
+            if update_match:
+                known_ranges[position] = identified
+            return identified
     range_id = f"{symbol}:range:{len(known_ranges) + 1}:{current.window_start}"
     identified = replace(current, range_id=range_id)
     known_ranges.append(identified)
@@ -119,15 +129,22 @@ def analyze_wyckoff_v2(
     # A parent SOS cannot produce an LPS after its configured horizon.  Older
     # bars therefore cannot alter any active chain and need not be replayed on
     # every all-market scan.
-    replay_tail = cfg.range_lookback + max(
+    range_lookback = cfg.range_lookback if cfg.range_detection_mode == "fixed" else max(cfg.adaptive_range_windows)
+    min_range_bars = cfg.range_min_bars if cfg.range_detection_mode == "fixed" else min(cfg.adaptive_range_windows)
+    replay_tail = range_lookback + max(
         cfg.spring_test_max_bars,
         cfg.sos_follow_through_max_bars + cfg.lps_max_bars_after_sos,
     ) + 2
-    if not full_replay and len(frame) > replay_tail:
+    # Adaptive range IDs are anchored by the first qualifying observation.
+    # A bounded tail cannot reconstruct that anchor for a long-lived range.
+    # Keep the research mode point-in-time reproducible by replaying its full
+    # available history; the production fixed mode retains the tail fast path.
+    effective_full_replay = full_replay or cfg.range_detection_mode == "adaptive"
+    if not effective_full_replay and len(frame) > replay_tail:
         frame = frame.tail(replay_tail).reset_index(drop=True)
     range_inputs = prepare_range_inputs(frame, cfg)
     event_horizon = max(cfg.spring_test_max_bars, cfg.sos_follow_through_max_bars + cfg.lps_max_bars_after_sos)
-    scan_start = cfg.range_min_bars if full_replay else max(cfg.range_min_bars, len(frame) - event_horizon - 1)
+    scan_start = min_range_bars if effective_full_replay else max(min_range_bars, len(frame) - event_horizon - 1)
     events: list[WyckoffEvent] = []
     entries: list[EntrySignal] = []
     ranges = 0
@@ -142,16 +159,26 @@ def analyze_wyckoff_v2(
         "LPS_CLASSIC_CONFIRMED", "LPS_SHALLOW_CONFIRMED",
     )}
     rejection_reasons: dict[str, int] = {}
+    last_adaptive_scan = None
+    last_range = None
 
     def reject(reason: str) -> None:
         rejection_reasons[reason] = rejection_reasons.get(reason, 0) + 1
 
     for index in range(scan_start, len(frame)):
-        trading_range = identify_range_before(range_inputs, index, cfg)
+        if cfg.range_detection_mode == "adaptive":
+            last_adaptive_scan = scan_adaptive_ranges(range_inputs, index, cfg)
+            trading_range = last_adaptive_scan.selected
+        else:
+            trading_range = identify_range_before(range_inputs, index, cfg)
         if trading_range is not None:
             ranges += 1
             funnel["TRADING_RANGE"] += 1
-            trading_range = _identify_range_id(symbol, trading_range, known_ranges)
+            trading_range = _identify_range_id(
+                symbol, trading_range, known_ranges,
+                update_match=cfg.range_detection_mode == "adaptive",
+            )
+        last_range = trading_range
         occurred_at = _date(frame, index)
         atr = float(range_inputs.atr[index])
         if atr <= 0:
@@ -628,15 +655,20 @@ def analyze_wyckoff_v2(
                 )
             )
 
+    diagnostics = summarize_events(
+        events,
+        bars=len(frame),
+        range_evaluations=ranges,
+        funnel=funnel,
+        rejection_reasons=rejection_reasons,
+    )
+    if cfg.range_detection_mode == "adaptive" and last_adaptive_scan is not None:
+        diagnostics["range_detection_mode"] = "adaptive"
+        diagnostics["range_candidates"] = [asdict(candidate) for candidate in last_adaptive_scan.candidates]
+        diagnostics["selected_range"] = asdict(last_range) if last_range is not None else None
     return WyckoffV2Analysis(
         symbol=symbol,
         events=tuple(events),
         entries=tuple(entries),
-        diagnostics=summarize_events(
-            events,
-            bars=len(frame),
-            range_evaluations=ranges,
-            funnel=funnel,
-            rejection_reasons=rejection_reasons,
-        ),
+        diagnostics=diagnostics,
     )

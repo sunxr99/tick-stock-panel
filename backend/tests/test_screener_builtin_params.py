@@ -10,6 +10,7 @@ from app.services.screener import ScreenerResult
 
 def test_wyckoff_archive_key_tracks_vp_contract_without_mutating_overrides(monkeypatch):
     from app.services import right_side_candidates, strategy_result_archive
+    from app.wyckoff import config as wyckoff_config
 
     inputs = dict(strategy_id="wyckoff_funnel", asset_type="stock", timeframe="1d", pool=None, params={}, overrides={})
     legacy = strategy_result_archive.signature(**inputs)
@@ -18,6 +19,9 @@ def test_wyckoff_archive_key_tracks_vp_contract_without_mutating_overrides(monke
     assert inputs["overrides"] == {}
     monkeypatch.setattr(right_side_candidates, "VP_CONTEXT_VERSION", "next_vp_contract")
     assert screener_api._archive_signature(**inputs) != current
+    vp_changed = screener_api._archive_signature(**inputs)
+    monkeypatch.setattr(wyckoff_config, "WYCKOFF_SELECTION_VERSION", "next_selection_contract")
+    assert screener_api._archive_signature(**inputs) != vp_changed
     inputs["strategy_id"] = "other_strategy"
     assert screener_api._archive_signature(**inputs) == strategy_result_archive.signature(**inputs)
 

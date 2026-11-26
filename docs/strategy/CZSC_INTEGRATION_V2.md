@@ -8,7 +8,7 @@
 
 选股不读取或下载 1/15/30/60 分钟K，不使用多周期共振，也不把 B 点解释为交易指令。结果行保留 `czsc_buy_types`、`czsc_buy_signals` 与 `czsc_confirmation_time`，列表标签显示 `CZSC · B1/B2/B3`，供用户进入个股详情核对结构与质量摘要。同一 `signal_name + raw_value + bi anchor` 在历史中已确认后，即使 CZSC 原始状态短暂消失又重现，也不能再次作为“新 B 点”入选。
 
-Wyckoff 漏斗结果页也可开启“筛 CZSC 新B点”。后端只在 Wyckoff 已经通过 L3 的候选中计算同一日线 B 点，再由页面本地过滤；它不改变漏斗正式入选集、评分或诊断，也不会重新扫描全市场。
+Wyckoff 漏斗内的 CZSC B 点计算现已暂时停用，结果行保留空的兼容字段。独立 `czsc_daily_buy_point` 策略与个股详情中的 CZSC 分析继续可用；漏斗正式入选目前由 L3 与 L1 当日 V2 信号合并决定。
 
 ## 调用链与周期
 

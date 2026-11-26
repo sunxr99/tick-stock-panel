@@ -171,12 +171,7 @@ def test_engine_keeps_wyckoff_snapshot_once_at_result_level(monkeypatch) -> None
     monkeypatch.setattr("app.wyckoff.funnel.run_funnel", lambda *_args, **_kwargs: snapshot)
     monkeypatch.setattr(
         "app.custom.chanlun.filter_daily_czsc_buy_points",
-        lambda _history: pl.DataFrame({
-            "symbol": ["000001.SZ"],
-            "czsc_buy_types": [["一买"]],
-            "czsc_buy_signals": [["日线_TEST_一买_任意_任意_0"]],
-            "czsc_confirmation_time": ["2026-07-20"],
-        }),
+        lambda _history: (_ for _ in ()).throw(AssertionError("CZSC must remain paused")),
     )
     ranking_calls = []
 
@@ -269,14 +264,14 @@ def test_engine_keeps_wyckoff_snapshot_once_at_result_level(monkeypatch) -> None
     assert result.rows[0]["vol_ratio_5d"] == 1.7
     assert result.rows[0]["rsi_14"] == 63.2
     assert result.rows[0]["momentum_20d"] == 0.16
-    assert result.rows[0]["czsc_buy_types"] == ["一买"]
-    assert result.rows[0]["czsc_confirmation_time"] == "2026-07-20"
+    assert result.rows[0]["czsc_buy_types"] == []
+    assert result.rows[0]["czsc_confirmation_time"] is None
     assert result.rows[0]["wyckoff_range_start"] == "2026-05-01"
     assert result.rows[0]["wyckoff_range_confirmed_at"] == "2026-07-20"
     assert result.rows[1]["czsc_buy_types"] == []
     assert result.rows[1]["czsc_confirmation_time"] is None
-    assert result.rows[0]["czsc_event_identity_version"] == 2
-    assert result.rows[1]["czsc_event_identity_version"] == 2
+    assert result.rows[0]["czsc_event_identity_version"] == 0
+    assert result.rows[1]["czsc_event_identity_version"] == 0
     assert result.rows[0]["research_candidate_rank"] == 1
     assert result.rows[0]["research_candidate_score"] == 76.0
     assert result.rows[0]["research_candidate_score_status"] == "UNVERIFIED_RESEARCH"
@@ -313,10 +308,10 @@ def test_engine_keeps_wyckoff_snapshot_once_at_result_level(monkeypatch) -> None
     assert "final_rank_score" not in result.rows[0]
     assert ranking_calls[0][0] == history["date"][0]
     assert result.scores == {}
-    assert result.evidence["formal_candidate_selection"] == "l3_plus_basic_filter_only"
+    assert result.evidence["formal_candidate_selection"] == "l3_union_l1_v2_signal_plus_basic_filter"
     assert result.evidence["research_candidate_order_status"] == "UNVERIFIED_RESEARCH"
     assert result.evidence["vp_research_coverage_count"] == 2
-    assert result.evidence["wyckoff_snapshot"]["v2"]["affects_formal_selection"] is False
+    assert result.evidence["wyckoff_snapshot"]["v2"]["affects_formal_selection"] is True
 
 
 def test_engine_applies_saved_board_filter_after_full_market_wyckoff_funnel(monkeypatch) -> None:
@@ -393,3 +388,71 @@ def test_engine_applies_saved_board_filter_after_full_market_wyckoff_funnel(monk
     assert result.evidence["all_wyckoff_candidate_count"] == 2
     assert result.evidence["basic_filter_candidate_count"] == 1
     assert result.evidence["basic_filter_applied"] is True
+
+
+def test_engine_unions_l1_today_v2_signals_with_l3_without_czsc(monkeypatch) -> None:
+    symbols = ["000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ"]
+    snapshot = FunnelResult(
+        layer1_symbols=symbols,
+        layer2_symbols=[symbols[0]],
+        layer3_symbols=[symbols[0]],
+        top_sectors=[], channel_map={}, pre_ignition_symbols=[],
+        triggers={}, stage_map={}, trading_ranges={},
+    )
+    monkeypatch.setattr("app.wyckoff.funnel.run_funnel", lambda *_a, **_kw: snapshot)
+
+    scanned: list[str] = []
+
+    def analyze(symbol, _frame, _config):
+        scanned.append(symbol)
+        event_type = {symbols[0]: "LPS", symbols[1]: "SOS", symbols[2]: "EVR_BULLISH_ABSORPTION"}.get(symbol)
+        events = ([{"event_type": event_type, "state": "SOS_CANDIDATE"}] if event_type else [])
+        return SimpleNamespace(
+            latest_payload=lambda _as_of: {
+                "signals": [], "entries": [], "events": events, "active_event": None,
+            },
+            diagnostics={"selected_range": None, "event_counts": {}},
+        )
+
+    monkeypatch.setattr("app.wyckoff.v2.analyze_wyckoff_v2", analyze)
+    monkeypatch.setattr(
+        "app.custom.chanlun.filter_daily_czsc_buy_points",
+        lambda _history: (_ for _ in ()).throw(AssertionError("CZSC must remain paused")),
+    )
+    monkeypatch.setattr(
+        "app.services.wyckoff_candidate_ranking.rank_wyckoff_candidates",
+        lambda _repo, *, as_of, candidates: candidates,
+    )
+    monkeypatch.setattr(
+        "app.services.volume_profile.VolumeProfileService.prepare_batch_context",
+        lambda *_a, **_kw: object(),
+    )
+    monkeypatch.setattr(
+        "app.services.volume_profile.VolumeProfileService.build_batch",
+        lambda *_a, **_kw: {},
+    )
+    history = pl.DataFrame({
+        "symbol": symbols,
+        "date": ["2026-07-20"] * len(symbols),
+        "open": [10.0] * len(symbols), "high": [11.0] * len(symbols),
+        "low": [9.0] * len(symbols), "close": [10.0] * len(symbols),
+        "volume": [1.0] * len(symbols), "amount": [1.0] * len(symbols),
+    }).with_columns(pl.col("date").str.to_date())
+    context = StrategyDataContext(
+        asset_type="stock", timeframe="1d", as_of=history["date"][0],
+        history=history, current=pl.DataFrame({"symbol": symbols}),
+        market={"wyckoff_benchmark": history.drop("symbol")}, repo=object(),
+    )
+    strategy = type("Strategy", (), {"wyckoff_config": FunnelConfig(), "basic_filter": {}})()
+
+    result = StrategyEngine(strategy_dirs=[])._run_wyckoff_funnel(
+        "wyckoff_funnel", strategy, context, started_at=0.0,
+    )
+
+    assert scanned == symbols
+    assert {row["symbol"] for row in result.rows} == set(symbols[:2])
+    assert {row["symbol"]: row["wyckoff_source"] for row in result.rows} == {
+        symbols[0]: "L3+V2", symbols[1]: "V2 signal",
+    }
+    assert result.evidence["wyckoff_snapshot"]["v2"]["signal_only_count"] == 1
+    assert all(row["czsc_buy_types"] == [] for row in result.rows)

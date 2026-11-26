@@ -131,10 +131,11 @@ export function StockPanel({
   })
   const wyckoffOverlay = useMemo(() => {
     const data = wyckoff.data
-    if (data?.status !== 'ok' || !data.trading_range) return { markers: [], lines: [] as ChartPriceLine[] }
+    if (data?.status !== 'ok') return { markers: [], lines: [] as ChartPriceLine[] }
     const asOf = String(data.as_of ?? '').slice(0, 10)
     const range = data.trading_range
-    const markers: ChartMarker[] = Object.entries(data.triggers ?? {})
+    const rangeWindowLabel = range?.selected_window ? ` · 动态${range.selected_window}日` : ''
+    const legacyMarkers: ChartMarker[] = Object.entries(data.triggers ?? {})
       .filter(([, hit]) => !!hit && !!asOf)
       .map(([kind]) => ({
         date: asOf,
@@ -143,13 +144,52 @@ export function StockPanel({
         label: kind.toUpperCase(),
         color: kind === 'sos' ? '#f59e0b' : '#a78bfa',
       }))
+    const eventLabels: Record<string, string> = {
+      SOS_DETECTED: '检测',
+      SOS_CONFIRMED: '确认',
+      SOS_FAILED: '失败',
+      LPS_CANDIDATE: '候选',
+      LPS_CLASSIC_CONFIRMED: '确认',
+      LPS_SHALLOW_CANDIDATE: '浅候选',
+      LPS_SHALLOW_CONFIRMED: '浅确认',
+      SPRING_DETECTED: '检测',
+      SPRING_CONFIRMED: '确认',
+      HARD_INVALIDATION: '失效',
+      TEST_REJECTED: '测试拒绝',
+      TEST_TIMEOUT: '测试超时',
+      NO_FOLLOW_THROUGH: '未跟进',
+      OBSERVATION: '观察',
+    }
+    const eventTypeLabels: Record<string, string> = {
+      SOS: 'SOS',
+      LPS: 'LPS',
+      LPS_SHALLOW: '浅LPS',
+      EVR_BULLISH_ABSORPTION: '吸收',
+      EVR_BEARISH_DISTRIBUTION: '派发',
+    }
+    const v2Markers: ChartMarker[] = (data.v2_events ?? [])
+      .filter(event => !!event.detected_at)
+      .map(event => {
+        const typeLabel = eventTypeLabels[event.event_type]
+          ?? (event.event_type.startsWith('SPRING') ? 'Spring' : event.event_type)
+        const kind = event.event_type === 'SOS' || event.event_type.startsWith('SPRING') || event.event_type.startsWith('LPS')
+          ? 'buy'
+          : 'neutral'
+        return {
+          date: String(event.detected_at).slice(0, 10),
+          kind,
+          above: event.event_type === 'SOS' || event.event_type.startsWith('SPRING'),
+          label: `V2 ${typeLabel} ${eventLabels[event.state] ?? event.state}`,
+          color: event.event_type === 'SOS' ? '#f59e0b' : event.event_type.startsWith('LPS') ? '#22c55e' : '#a78bfa',
+        }
+      })
     return {
-      markers,
-      lines: [
-        { value: range.resistance, label: 'Wyckoff 阻力', color: '#f97316' },
-        { value: range.mid, label: 'Wyckoff 中轴', color: '#a78bfa' },
-        { value: range.support, label: 'Wyckoff 支撑', color: '#22c55e' },
-      ] as ChartPriceLine[],
+      markers: [...legacyMarkers, ...v2Markers],
+      lines: range ? [
+        { value: range.resistance, label: `Wyckoff 阻力${rangeWindowLabel}`, color: '#f97316' },
+        { value: range.mid, label: `Wyckoff 中轴${rangeWindowLabel}`, color: '#a78bfa' },
+        { value: range.support, label: `Wyckoff 支撑${rangeWindowLabel}`, color: '#22c55e' },
+      ] as ChartPriceLine[] : [],
     }
   }, [wyckoff.data])
 

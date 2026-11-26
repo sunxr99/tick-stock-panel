@@ -28,8 +28,8 @@ const MODES: Record<Tab, { title: string; subtitle: string; icon: typeof BarChar
     icon: ShieldCheck,
   },
   wyckoff: {
-    title: 'Wyckoff V2',
-    subtitle: '独立事件研究回测，不影响正式选股',
+    title: 'Wyckoff 结构信号引擎',
+    subtitle: 'Spring / SOS / LPS 事件研究，不影响正式选股',
     icon: FlaskConical,
   },
 }

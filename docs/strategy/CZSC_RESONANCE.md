@@ -73,4 +73,4 @@
 3. 没有增量缓存，也没有历史逐 bar 共振事件；未来若增加历史 marker，必须以每个时点冻结的四周期 snapshot 逐步重放，并以最大 confirmation time 写入事件。
 4. 新增模式应只扩展 `_analyze_resonance` 的明确状态关系、补对应单元测试及本表；不得回到单周期层自行重算 CZSC 结构。
 5. `czsc_daily_buy_point` 只筛日线新确认的单周期 B1/B2/B3，不消费或产生 resonance；不能将它的入选结果表述为多周期共振。
-6. Wyckoff 结果页的 CZSC B 点开关同样不消费或产生 resonance；它只是对 Wyckoff L3 候选的单周期日线辅助过滤。
+6. Wyckoff 漏斗内的 CZSC B 点辅助计算现已暂时停用；独立 CZSC 策略及个股详情仍可使用，均不改变 resonance 定义。

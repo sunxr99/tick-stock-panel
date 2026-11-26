@@ -26,6 +26,11 @@ class TradingRangeSnapshot:
     drift_pct: float = 0.0
     support_stability: float = 0.0
     resistance_stability: float = 0.0
+    selected_window: int | None = None
+    boundary_source: str | None = None
+    inside_ratio: float | None = None
+    drift_width_ratio: float | None = None
+    slope_width_ratio: float | None = None
 
 
 @dataclass(frozen=True)
@@ -68,10 +73,22 @@ class WyckoffV2Analysis:
     entries: tuple[EntrySignal, ...]
     diagnostics: dict[str, Any]
 
+    @staticmethod
+    def _event_payload(event: WyckoffEvent) -> dict[str, Any]:
+        payload = asdict(event)
+        snapshot = payload["range_snapshot"]
+        for field_name in ("selected_window", "boundary_source", "inside_ratio", "drift_width_ratio", "slope_width_ratio"):
+            if snapshot[field_name] is None:
+                del snapshot[field_name]
+        return payload
+
     def latest_payload(self, as_of: str) -> dict[str, Any]:
-        """Return only events/entries generated on the strategy's latest bar."""
+        """Return events detected or confirmed, and entries generated, on this bar."""
         today_entries = [entry for entry in self.entries if entry.occurred_at == as_of]
-        today_events = [event for event in self.events if event.detected_at == as_of]
+        today_events = [
+            event for event in self.events
+            if event.detected_at == as_of or event.confirmed_at == as_of
+        ]
         active = next(
             (
                 event
@@ -90,6 +107,6 @@ class WyckoffV2Analysis:
         return {
             "signals": [entry.entry_type for entry in today_entries],
             "entries": [asdict(entry) for entry in today_entries],
-            "events": [asdict(event) for event in today_events],
-            "active_event": asdict(active) if active else None,
+            "events": [self._event_payload(event) for event in today_events],
+            "active_event": self._event_payload(active) if active else None,
         }

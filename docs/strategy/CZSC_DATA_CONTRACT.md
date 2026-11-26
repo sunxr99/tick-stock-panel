@@ -12,4 +12,4 @@
 
 结果行的 `czsc_event_identity_version=2` 表示已使用“同一 signal、raw value 与笔锚点仅首次确认”的事件口径。前端发现旧缓存没有该版本时会重跑该策略，避免历史状态重现被继续显示为新 B 点。
 
-Wyckoff 的 CZSC B 点开关只将上述日线字段附加到其 L3 结果行；CZSC 不可用或候选数据异常时，该标的 B 点字段为空，开关按空结果 fail closed。
+Wyckoff 漏斗内的 CZSC B 点计算现已暂时停用，结果行的 B 点字段为空；独立 CZSC 策略与个股详情继续遵守上述日线数据契约。

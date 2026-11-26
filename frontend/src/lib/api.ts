@@ -1572,7 +1572,19 @@ export interface WyckoffChartData {
   stage?: string
   trigger?: string
   layers?: { l1: boolean; l2: boolean; l3: boolean }
-  trading_range?: { support: number; resistance: number; mid: number } | null
+  trading_range?: {
+    support: number
+    resistance: number
+    mid: number
+    selected_window?: number | null
+    boundary_source?: string | null
+    quality_score?: number | null
+  } | null
+  v2_events?: Array<{
+    event_type: string
+    state: string
+    detected_at: string
+  }>
   triggers?: Record<string, { symbol: string; score: number } | null>
   top_sectors?: string[]
 }

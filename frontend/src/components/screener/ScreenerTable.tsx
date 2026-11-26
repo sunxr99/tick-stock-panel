@@ -545,6 +545,7 @@ export function ScreenerTable({
           <td key={col.id} className={numCls}>
             {isWyckoff ? (
               <span className="inline-flex items-center justify-end gap-1.5">
+                {r.wyckoff_source && <span className="text-xs text-accent" title="Wyckoff 正式候选来源">{r.wyckoff_source}</span>}
                 <span className="text-muted">研究 #{r.research_candidate_rank ?? '—'}</span>
                 <span
                   className="cursor-help text-accent font-medium"
@@ -567,7 +568,11 @@ export function ScreenerTable({
         )
       }
       case 'signals': {
-        const signals = getSignals(r)
+        // Wyckoff rows may include historical today-ever rows from before the
+        // CZSC pause. Never render those cached B-point badges in this table.
+        const signals = getSignals(activeStrategy === WYCKOFF_FUNNEL_ID
+          ? { ...r, czsc_buy_types: [], czsc_buy_signals: [] }
+          : r)
         return (
           <td key={col.id} className="px-3 py-2">
             {signals.length > 0 ? (
@@ -647,7 +652,7 @@ export function ScreenerTable({
         if (col.source.type !== 'builtin') return undefined
         const key = col.source.key
         if (key === 'score' && activeStrategy === WYCKOFF_FUNNEL_ID) {
-          return <span title="正式入选只由 Wyckoff L3 与基础过滤决定。此列为未验证的 Legacy StrengthScore 研究排序；SW2+SW3 V2 仅用于展示与消融研究；VP 仅作风险路由。">研究排序</span>
+          return <span title="正式入选由 Wyckoff L3 与 L1 当日 V2 信号合并，再应用基础过滤。此列为未验证的 Legacy StrengthScore 研究排序；VP 仅作观察。">研究排序</span>
         }
         // 日k 蜡烛图开关
         if (key === 'candle' && onToggleDailyKChart) {

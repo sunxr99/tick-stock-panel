@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+WYCKOFF_SELECTION_VERSION = "l1_v2_union_v1"
+
 
 @dataclass
 class FunnelConfig:

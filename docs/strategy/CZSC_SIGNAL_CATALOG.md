@@ -19,7 +19,7 @@
 
 `czsc_daily_buy_point` 只使用本表前四个 B/S 信号中的 `一买/二买/三买` 值。对每个标的它先比较最后一根已收盘日K与前一根的 CZSC 快照；只有边沿出现后才向前核验同一 signal 名、原始 value 与笔锚点是否已确认。历史状态重现不会再次入选。该策略不筛选一卖/二卖/三卖，不扫描分钟周期，也不以质量摘要或共振追加筛选条件。
 
-Wyckoff 结果的 CZSC 开关复用完全相同的 B 点定义；它只对 L3 候选附加 `czsc_buy_types` 等证据，不能把开关结果理解为 Wyckoff 或 CZSC 的新 signal 定义。
+Wyckoff 漏斗内的 CZSC B 点计算现已暂时停用，结果行中的 `czsc_buy_types` 等字段为空。独立的 `czsc_daily_buy_point` 策略仍按上述 B 点定义运行；未来恢复 Wyckoff 辅助计算时不得将其理解为 Wyckoff 或 CZSC 的新 signal 定义。
 
 ## 当前 DTO 与展示
 

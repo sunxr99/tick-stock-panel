@@ -318,11 +318,30 @@ def get_wyckoff_chart_data(symbol: str, request: Request):
             "symbol": normalized,
             "as_of": cached.get("as_of"),
             "status": "not_selected",
-            "message": "该股票未进入最近一次威科夫漏斗 L3 结果",
+            "message": "该股票未进入最近一次威科夫漏斗 L3 或 V2 信号结果",
         }
     # 新缓存把全市场快照存到策略级 evidence，只存一份；兼容旧缓存中每行的副本。
     evidence = result.get("evidence") if isinstance(result.get("evidence"), dict) else {}
     snapshot = evidence.get("wyckoff_snapshot") or row.get("wyckoff_snapshot") or {}
+    v2_snapshot = snapshot.get("v2") if isinstance(snapshot.get("v2"), dict) else {}
+    if v2_snapshot.get("range_detection_mode") == "adaptive":
+        trading_range = (v2_snapshot.get("trading_ranges") or {}).get(normalized)
+    else:
+        trading_range = (snapshot.get("trading_ranges") or {}).get(normalized)
+    if trading_range is None:
+        for event in row.get("wyckoff_v2_events") or []:
+            frozen = event.get("range_snapshot") if isinstance(event, dict) else None
+            if isinstance(frozen, dict):
+                trading_range = {
+                    "support": frozen.get("support"),
+                    "resistance": frozen.get("resistance"),
+                    "mid": (float(frozen["support"]) + float(frozen["resistance"])) / 2
+                    if frozen.get("support") is not None and frozen.get("resistance") is not None else None,
+                    "creek": frozen.get("creek"),
+                    "range_start": frozen.get("window_start"),
+                    "range_confirmed_at": frozen.get("window_end"),
+                }
+                break
     return {
         "symbol": normalized,
         "as_of": result.get("as_of") or cached.get("as_of"),
@@ -335,7 +354,8 @@ def get_wyckoff_chart_data(symbol: str, request: Request):
             "l2": normalized in snapshot.get("layer2_symbols", []),
             "l3": normalized in snapshot.get("layer3_symbols", []),
         },
-        "trading_range": (snapshot.get("trading_ranges") or {}).get(normalized),
+        "trading_range": trading_range,
+        "v2_events": row.get("wyckoff_v2_events", []),
         "triggers": {
             key: next((item for item in hits if item.get("symbol") == normalized), None)
             for key, hits in (snapshot.get("triggers") or {}).items()

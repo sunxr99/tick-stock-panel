@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from app.services import strategy_cache
+from app.wyckoff.config import WYCKOFF_SELECTION_VERSION
 
 
 def _result(*symbols: str) -> dict:
@@ -55,6 +56,7 @@ def test_cache_compacts_legacy_per_row_wyckoff_snapshot(tmp_path):
         "wyckoff_funnel": {
             "total": 2,
             "as_of": "2026-07-20",
+            "evidence": {"wyckoff_selection_version": WYCKOFF_SELECTION_VERSION, "wyckoff_snapshot": snapshot},
             "rows": [
                 {"symbol": "000001.SZ", "wyckoff_snapshot": snapshot},
                 {"symbol": "000002.SZ", "wyckoff_snapshot": snapshot},
@@ -69,6 +71,22 @@ def test_cache_compacts_legacy_per_row_wyckoff_snapshot(tmp_path):
     assert result["evidence"]["wyckoff_snapshot"] == snapshot
     ever_rows = cached["today_ever_rows"]["wyckoff_funnel"].values()
     assert all("wyckoff_snapshot" not in row for row in ever_rows)
+
+
+def test_legacy_wyckoff_cache_is_excluded_on_read_and_same_day_merge(tmp_path):
+    strategy_cache.write_cache(tmp_path, "2026-07-20", {
+        "wyckoff_funnel": _result("000001.SZ"),
+        "strategy_a": _result("600000.SH"),
+    })
+
+    cached = strategy_cache.read_cache(tmp_path)
+    assert "wyckoff_funnel" not in cached["results"]
+    assert "wyckoff_funnel" not in cached["today_ever_rows"]
+    assert "strategy_a" in cached["results"]
+
+    strategy_cache.write_cache(tmp_path, "2026-07-20", {"strategy_b": _result("000002.SZ")})
+    merged = strategy_cache.read_cache(tmp_path)
+    assert set(merged["results"]) == {"strategy_a", "strategy_b"}
 
 
 def test_read_cache_skips_file_over_size_limit(monkeypatch, tmp_path):

@@ -43,7 +43,7 @@ export function WyckoffV2Backtest() {
   const toggleExperiment = (key: string) => setExperiments(current => current.includes(key) ? current.filter(value => value !== key) : [...current, key])
 
   return <section className="mx-auto max-w-7xl space-y-4">
-    <div className="rounded-card border border-accent/30 bg-accent/5 p-3 text-sm text-secondary">Wyckoff V2 研究回测，不影响正式选股结果。成交口径：信号确认后下一交易日开盘买入，T+N 收盘评估。</div>
+    <div className="rounded-card border border-accent/30 bg-accent/5 p-3 text-sm text-secondary">Wyckoff 结构信号引擎研究回测；正式候选由股票筛选引擎决定。此处的 SOS 与选股 L2 通道规则不同。成交口径：信号确认后下一交易日开盘买入，T+N 收盘评估。</div>
     <div className="grid gap-3 rounded-card border border-border bg-surface p-4 md:grid-cols-4">
       <label className="text-sm">开始日期<input className="mt-1 w-full rounded border border-border bg-base p-2" type="date" value={startDate} onChange={event => setStartDate(event.target.value)} /></label>
       <label className="text-sm">结束日期<input className="mt-1 w-full rounded border border-border bg-base p-2" type="date" value={endDate} onChange={event => setEndDate(event.target.value)} /></label>

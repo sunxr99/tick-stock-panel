@@ -360,7 +360,7 @@ def run_event_backtest_frames(
             "events_per_range": _round(mean(events_per_range.values())) if events_per_range else 0.0,
             "repeat_events_within_5_days": repeats[5],
             "repeat_events_within_10_days": repeats[10],
-            "duplicate_event_rate": _round(repeats[10] / sum(events_per_symbol)) if events_per_symbol else 0.0,
+            "duplicate_event_rate": _round(repeats[10] / sum(events_per_symbol)) if sum(events_per_symbol) else 0.0,
         },
         "config": asdict(cfg),
     }

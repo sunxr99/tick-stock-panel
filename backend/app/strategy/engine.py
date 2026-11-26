@@ -1099,6 +1099,7 @@ class StrategyEngine:
         started_at: float,
     ) -> StrategyResult:
         """Execute the dedicated all-market Wyckoff funnel backend."""
+        from app.wyckoff.config import WYCKOFF_SELECTION_VERSION
         from app.wyckoff.funnel import run_funnel
 
         if context.history is None or context.history.is_empty():
@@ -1135,7 +1136,7 @@ class StrategyEngine:
         # Keep the funnel's cross-sectional calculation on the full market
         # universe.  Applying a board subset before ``run_funnel`` would alter
         # Layer 2 strength/RPS meanings.  The saved strategy-card basic filter
-        # instead controls which formal L3 candidates are exposed afterwards,
+        # instead controls which formal L3 or V2 signal candidates are exposed afterwards,
         # matching the behavior of other strategy backends.
         basic_filter = dict(getattr(strategy, "basic_filter", {}) or {})
         if (overrides or {}).get("basic_filter"):
@@ -1146,35 +1147,64 @@ class StrategyEngine:
             and not current.is_empty()
             and "symbol" in current.columns
         )
-        if filter_applied:
-            eligible_symbols = {
+        eligible_symbols = (
+            {
                 str(symbol)
                 for symbol in self._apply_basic_filter(current, basic_filter)
                 .get_column("symbol")
                 .drop_nulls()
                 .to_list()
             }
-            candidate_symbols = [
-                symbol for symbol in result.layer3_symbols if symbol in eligible_symbols
-            ]
-        else:
-            candidate_symbols = list(result.layer3_symbols)
+            if filter_applied else set(result.layer1_symbols)
+        )
         trigger_lists: dict[str, list[str]] = {}
         for trigger, hits in result.triggers.items():
             for symbol, _score in hits:
                 trigger_lists.setdefault(symbol, []).append(trigger)
-        from app.wyckoff.v2 import analyze_wyckoff_v2
+        from app.wyckoff.v2 import WyckoffV2Config, analyze_wyckoff_v2
 
         as_of = str(context.as_of)
+        v2_config = WyckoffV2Config(range_detection_mode="adaptive")
         v2_payloads: dict[str, dict] = {}
+        v2_trading_ranges: dict[str, dict] = {}
         v2_errors: dict[str, str] = {}
         v2_event_counts: dict[str, int] = {}
         v2_entry_counts: dict[str, int] = {}
-        for symbol in candidate_symbols:
+        v2_signal_symbols: set[str] = set()
+        for symbol in result.layer1_symbols:
             try:
-                analysis = analyze_wyckoff_v2(symbol, df_map[symbol])
+                analysis = analyze_wyckoff_v2(symbol, df_map[symbol], v2_config)
                 payload = analysis.latest_payload(as_of)
                 v2_payloads[symbol] = payload
+                signal_events = [
+                    event for event in payload["events"]
+                    if event["state"] not in {
+                        "HARD_INVALIDATION", "TEST_TIMEOUT", "TEST_REJECTED",
+                        "NO_FOLLOW_THROUGH", "SOS_FAILED", "LPS_FAILED",
+                    }
+                    and (
+                        event["event_type"] in {"SOS", "LPS", "LPS_SHALLOW"}
+                        or str(event["event_type"]).startswith("SPRING_")
+                    )
+                ]
+                if signal_events or payload["entries"]:
+                    v2_signal_symbols.add(symbol)
+                selected_range = analysis.diagnostics.get("selected_range")
+                if isinstance(selected_range, dict):
+                    support = selected_range.get("support")
+                    resistance = selected_range.get("resistance")
+                    if support is not None and resistance is not None:
+                        v2_trading_ranges[symbol] = {
+                            "support": support,
+                            "resistance": resistance,
+                            "mid": (float(support) + float(resistance)) / 2.0,
+                            "creek": selected_range.get("creek"),
+                            "range_start": selected_range.get("window_start"),
+                            "range_confirmed_at": selected_range.get("window_end"),
+                            "selected_window": selected_range.get("selected_window"),
+                            "boundary_source": selected_range.get("boundary_source"),
+                            "quality_score": selected_range.get("quality"),
+                        }
                 for event_type, count in analysis.diagnostics["event_counts"].items():
                     v2_event_counts[event_type] = v2_event_counts.get(event_type, 0) + count
                 for entry in payload["entries"]:
@@ -1186,31 +1216,18 @@ class StrategyEngine:
                 # in evidence instead of silently manufacturing a v2 signal.
                 logger.warning("wyckoff v2 analysis skipped for %s: %s", symbol, exc)
                 v2_errors[symbol] = str(exc)
+        selected_symbols = set(result.layer3_symbols) | v2_signal_symbols
+        candidate_symbols = [
+            symbol for symbol in result.layer1_symbols
+            if symbol in selected_symbols and symbol in eligible_symbols
+        ]
         trigger_map = {
             symbol: payload["signals"][0]
             for symbol, payload in v2_payloads.items()
             if payload["signals"]
         }
-        # CZSC is deliberately evaluated only after Wyckoff L3 has narrowed
-        # the universe.  Its result is supplemental row evidence used by the
-        # result-page toggle; it must not alter Wyckoff's formal funnel result.
-        czsc_rows_by_symbol: dict[str, dict] = {}
-        czsc_event_identity_version = 0
-        try:
-            from app.custom.chanlun import (
-                CZSC_EVENT_IDENTITY_VERSION,
-                filter_daily_czsc_buy_points,
-            )
-
-            czsc_rows_by_symbol = {
-                str(row["symbol"]): row
-                for row in filter_daily_czsc_buy_points(
-                    context.history.filter(pl.col("symbol").is_in(candidate_symbols))
-                ).to_dicts()
-            }
-            czsc_event_identity_version = CZSC_EVENT_IDENTITY_VERSION
-        except Exception as exc:  # pragma: no cover - optional CZSC dependency isolation
-            logger.warning("Wyckoff result CZSC B-point enrichment skipped: %s", exc)
+        # Wyckoff result enrichment is paused; the independent CZSC strategy
+        # and stock-detail analysis remain available.
         snapshot = result.to_snapshot()
         sector_map_source = str(
             market.get("wyckoff_sector_map_source", "current_enriched_industry")
@@ -1227,9 +1244,17 @@ class StrategyEngine:
             "source": sector_map_source,
         }
         snapshot["v2"] = {
-            "mode": "parallel_diagnostics",
-            "affects_formal_selection": False,
+            "mode": "l1_signal_scan",
+            "affects_formal_selection": True,
+            "range_detection_mode": "adaptive",
+            "trading_ranges": v2_trading_ranges,
+            "range_count": len(v2_trading_ranges),
             "analysed_symbols": len(v2_payloads),
+            "signal_symbols": sorted(v2_signal_symbols),
+            "signal_count": len(v2_signal_symbols),
+            "signal_only_count": len(
+                (set(candidate_symbols) & v2_signal_symbols) - set(result.layer3_symbols)
+            ),
             "errors": v2_errors,
             "event_counts": v2_event_counts,
             "latest_entry_counts": v2_entry_counts,
@@ -1262,18 +1287,21 @@ class StrategyEngine:
                 "wyckoff_v2_entries": v2_payloads.get(symbol, {}).get("entries", []),
                 "wyckoff_v2_events": v2_payloads.get(symbol, {}).get("events", []),
                 "wyckoff_v2_active_event": v2_payloads.get(symbol, {}).get("active_event"),
-                "wyckoff_source": result.final_traces.get(symbol, {}).get("source", "L3 strict"),
-                "wyckoff_l3_path": result.final_traces.get(symbol, {}).get("l3_path", "unknown"),
+                "wyckoff_source": (
+                    "L3+V2" if symbol in result.layer3_symbols and symbol in v2_signal_symbols
+                    else "L3 strict" if symbol in result.layer3_symbols else "V2 signal"
+                ),
+                "wyckoff_l3_path": result.final_traces.get(symbol, {}).get("l3_path", "not_passed"),
                 "wyckoff_l4": result.final_traces.get(symbol, {}).get("l4", "reject"),
                 "wyckoff_l4_failure": result.final_traces.get(symbol, {}).get("l4_failure"),
                 # Observation metadata produced on this exact as_of history;
                 # no future-confirmed range is backfilled into prior rows.
                 "wyckoff_range_start": result.trading_ranges.get(symbol, {}).get("range_start"),
                 "wyckoff_range_confirmed_at": result.trading_ranges.get(symbol, {}).get("range_confirmed_at"),
-                "czsc_buy_types": czsc_rows_by_symbol.get(symbol, {}).get("czsc_buy_types", []),
-                "czsc_buy_signals": czsc_rows_by_symbol.get(symbol, {}).get("czsc_buy_signals", []),
-                "czsc_confirmation_time": czsc_rows_by_symbol.get(symbol, {}).get("czsc_confirmation_time"),
-                "czsc_event_identity_version": czsc_event_identity_version,
+                "czsc_buy_types": [],
+                "czsc_buy_signals": [],
+                "czsc_confirmation_time": None,
+                "czsc_event_identity_version": 0,
             }
             for symbol in candidate_symbols
         ]
@@ -1403,7 +1431,7 @@ class StrategyEngine:
                    for level in ("poc", "vah", "val") for lag in (1, 3)},
                 "vp_research_covered": str(row["symbol"]) in vp_rows,
                 "timing_status": None,
-                "ranking_mode": "formal_l3_with_unverified_research_order",
+                "ranking_mode": "formal_l3_or_l1_v2_signal_with_unverified_research_order",
             })
             rows.append(row)
         rows = order_rows(rows)
@@ -1422,7 +1450,8 @@ class StrategyEngine:
                 "wyckoff_research_trigger_affects_formal_selection": False,
                 "basic_filter_candidate_count": len(candidates),
                 "basic_filter_applied": filter_applied,
-                "formal_candidate_selection": "l3_plus_basic_filter_only",
+                "formal_candidate_selection": "l3_union_l1_v2_signal_plus_basic_filter",
+                "wyckoff_selection_version": WYCKOFF_SELECTION_VERSION,
                 "research_candidate_order_status": "UNVERIFIED_RESEARCH",
                 "vp_research_coverage_limit": VP_RESEARCH_COVERAGE_LIMIT,
                 "vp_research_coverage_count": len(vp_research_candidates),

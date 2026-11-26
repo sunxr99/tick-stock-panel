@@ -125,6 +125,18 @@ def _read_cache_unlocked(data_dir: Path) -> dict | None:
         logger.warning("读取策略缓存失败 (%s): %s", type(e).__name__, e)
         return None
 
+    # A persisted Wyckoff result from the previous L3-only contract must not
+    # be presented or merged into today's L1/V2 union after a code reload.
+    from app.wyckoff.config import WYCKOFF_SELECTION_VERSION
+
+    old_result = (cached.get("results") or {}).get("wyckoff_funnel")
+    if isinstance(old_result, dict):
+        evidence = old_result.get("evidence") or {}
+        if evidence.get("wyckoff_selection_version") != WYCKOFF_SELECTION_VERSION:
+            for key in ("results", "today_ever_rows", "today_ever_matched"):
+                value = cached.get(key)
+                if isinstance(value, dict):
+                    value.pop("wyckoff_funnel", None)
     return cached
 
 

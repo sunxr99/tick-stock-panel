@@ -9,12 +9,26 @@ Wyckoff constants and should be calibrated with the replay report.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 
 @dataclass(frozen=True)
 class WyckoffV2Config:
     range_lookback: int = 90
     range_min_bars: int = 40
+    range_detection_mode: Literal["fixed", "adaptive"] = "fixed"
+    adaptive_range_windows: tuple[int, ...] = (20, 30, 45, 60, 90)
+    adaptive_min_quality: float = 0.60
+    adaptive_quality_margin: float = 0.10
+    adaptive_min_independent_tests: int = 2
+    adaptive_touch_gap_bars: int = 3
+    adaptive_inside_ratio_min: float = 0.75
+    adaptive_drift_width_ratio_max: float = 0.50
+    adaptive_slope_width_ratio_max: float = 0.50
+    adaptive_range_width_atr_min: float = 2.0
+    adaptive_range_width_atr_max: float = 16.0
+    adaptive_range_width_pct_ceiling: float = 45.0
+    adaptive_quantile_quality_penalty: float = 0.10
     atr_window: int = 20
     swing_window: int = 3
     range_width_atr_min: float = 4.0
@@ -77,3 +91,20 @@ class WyckoffV2Config:
     evr_near_boundary_atr: float = 1.0
     evr_bullish_min_clv: float = 0.60
     evr_bearish_max_clv: float = 0.40
+
+    def __post_init__(self) -> None:
+        if self.range_detection_mode not in {"fixed", "adaptive"}:
+            raise ValueError("range_detection_mode must be fixed or adaptive")
+        windows = self.adaptive_range_windows
+        if not windows or any(type(window) is not int or window < 3 for window in windows) or tuple(sorted(set(windows))) != windows:
+            raise ValueError("adaptive_range_windows must contain unique ascending trading-day counts >= 3")
+        for name in ("adaptive_min_quality", "adaptive_quality_margin", "adaptive_inside_ratio_min", "adaptive_quantile_quality_penalty"):
+            value = getattr(self, name)
+            if not 0 <= value <= 1:
+                raise ValueError(f"{name} must be in [0, 1]")
+        if self.adaptive_min_independent_tests < 1 or self.adaptive_touch_gap_bars < 1:
+            raise ValueError("adaptive test counts and touch gap must be positive")
+        if self.adaptive_drift_width_ratio_max <= 0 or self.adaptive_slope_width_ratio_max <= 0:
+            raise ValueError("adaptive drift and slope limits must be positive")
+        if not 0 < self.adaptive_range_width_atr_min < self.adaptive_range_width_atr_max or self.adaptive_range_width_pct_ceiling <= 0:
+            raise ValueError("adaptive range width limits are invalid")

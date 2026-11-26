@@ -238,10 +238,15 @@ def _archive_signature(
 ) -> str:
     if strategy_id == "wyckoff_funnel":
         from app.services.right_side_candidates import VP_CONTEXT_VERSION
+        from app.wyckoff.config import WYCKOFF_SELECTION_VERSION
 
-        # A new observation contract must not reuse a VP20/60 archive. Old
-        # files remain intact and cached historical rows retain their labels.
-        overrides = {**overrides, "_vp_context_version": VP_CONTEXT_VERSION}
+        # New VP or Wyckoff selection contracts must not reuse an old archive.
+        # Old files remain intact and retain their historical labels.
+        overrides = {
+            **overrides,
+            "_vp_context_version": VP_CONTEXT_VERSION,
+            "_wyckoff_selection_version": WYCKOFF_SELECTION_VERSION,
+        }
     return strategy_result_archive.signature(
         strategy_id=strategy_id,
         asset_type=asset_type,
@@ -403,6 +408,19 @@ def _cached_with_realtime(request: Request) -> dict:
     if monitor_engine is not None:
         realtime_results = monitor_engine.latest_strategy_results()
         if realtime_results:
+            from app.wyckoff.config import WYCKOFF_SELECTION_VERSION
+
+            realtime_wyckoff = realtime_results.get("wyckoff_funnel")
+            if isinstance(realtime_wyckoff, dict):
+                evidence = realtime_wyckoff.get("evidence") or {}
+                if evidence.get("wyckoff_selection_version") != WYCKOFF_SELECTION_VERSION:
+                    # A monitor cycle may still hold an in-memory result from
+                    # before the L1/V2 selection and CZSC pause were loaded.
+                    realtime_results = {
+                        strategy_id: result
+                        for strategy_id, result in realtime_results.items()
+                        if strategy_id != "wyckoff_funnel"
+                    }
             results = dict(cached.get("results") or {})
             results.update(realtime_results)
             cached = dict(cached)
