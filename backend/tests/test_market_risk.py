@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 import polars as pl
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -80,6 +81,21 @@ def test_build_market_risk_uses_active_stock_denominators_and_windows(tmp_path):
     assert row["market_amount_ma5_ratio_20"] == 1.0
     assert row["market_strength_volume_score"] == 50.0
     assert row["market_strength_score"] == 62.5
+
+
+@pytest.mark.parametrize("dataset", ["kline_daily", "kline_index_daily"])
+@pytest.mark.parametrize("integer_first", [False, True])
+def test_market_risk_accepts_integer_and_float_turnover_partitions(tmp_path, dataset, integer_first):
+    dates = _write_market_data(tmp_path, days=30)
+    expected = market_risk.build_market_risk_rows(tmp_path, dates[-1], dates[-1])
+    target_date = dates[0] if integer_first else dates[-1]
+    path = tmp_path / dataset / f"date={target_date.isoformat()}" / "part.parquet"
+    frame = pl.read_parquet(path).with_columns(pl.col("volume", "amount").cast(pl.Int64))
+    frame.write_parquet(path)
+
+    actual = market_risk.build_market_risk_rows(tmp_path, dates[-1], dates[-1])
+
+    assert actual.drop("computed_at", "calculation_ms").equals(expected.drop("computed_at", "calculation_ms"))
 
 
 def test_short_history_is_marked_partial_not_neutral(tmp_path):

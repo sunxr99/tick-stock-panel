@@ -1,0 +1,21 @@
+{
+  "source": "tushare_tdx_index_tdx_daily_tdx_member",
+  "requested_sessions": 2,
+  "trade_dates": [
+    "20260924",
+    "20260925"
+  ],
+  "index_rows": 2,
+  "daily_rows": 2,
+  "member_rows_by_date": {
+    "20260925": 1,
+    "20260924": 1
+  },
+  "skipped_existing_trade_dates": [
+    "20260924"
+  ],
+  "skipped_without_members": [],
+  "member_storage": "tdx_members/trade_date=<YYYYMMDD>/part.parquet",
+  "point_in_time_key": "trade_date + ts_code + con_code",
+  "note": "TDX categories are flat: concept, industry, style, and region; no level hierarchy is inferred."
+}

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import * as echarts from 'echarts'
 import type { ECharts, EChartsOption } from 'echarts'
+import { ChevronDown, ChevronRight } from 'lucide-react'
 import { api } from '@/lib/api'
 import { useChartTheme } from '@/lib/theme'
 import type { FrontendExtension, FrontendSlotRegistration } from '@/extensions/types'
@@ -262,6 +263,7 @@ function ChanlunFooter({
   const [syncJobId, setSyncJobId] = useState<string | null>(null)
   const [syncMessage, setSyncMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [expanded, setExpanded] = useState(false)
   const requestVersion = useRef(0)
 
   // 缠论画图基于日线结构, 仅在日K视图显示
@@ -279,6 +281,7 @@ function ChanlunFooter({
     setTimeframe('日线')
     setSyncJobId(null)
     setSyncMessage(null)
+    setExpanded(false)
   }, [symbol])
 
   useEffect(() => {
@@ -318,7 +321,7 @@ function ChanlunFooter({
   const chartData = data?.timeframes[timeframe] ?? data?.timeframes['日线'] ?? null
 
   useEffect(() => {
-    if (!chartRef.current || !chartData) return
+    if (!expanded || !chartRef.current || !chartData) return
     if (!chart.current) chart.current = echarts.init(chartRef.current)
     const currentChart = chart.current
     const eventName = data?.resonance?.event?.resonance_type
@@ -334,7 +337,7 @@ function ChanlunFooter({
       currentChart.dispose()
       chart.current = null
     }
-  }, [chartData, ct, data?.resonance, timeframe])
+  }, [expanded, chartData, ct, data?.resonance, timeframe])
 
   useEffect(() => {
     const onResize = () => chart.current?.resize()
@@ -381,13 +384,17 @@ function ChanlunFooter({
     : null
 
   return (
-    <div className="border-t border-border px-4 py-3">
+    <div className="border-t border-border px-1 py-2">
+      <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
+        className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-sm font-medium text-foreground hover:bg-elevated">
+        {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+        缠论结构 · {name ?? symbol}
+        {meta && <span className="ml-2 text-xs font-normal text-secondary">{timeframe} · {meta}</span>}
+      </button>
+      {expanded && <div className="px-2 pt-2">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <span className="text-sm font-medium text-foreground">
-            缠论结构 · {name ?? symbol}
-          </span>
-          {meta && <span className="text-xs text-secondary">{timeframe} · {meta}</span>}
+          <span className="text-xs text-secondary">结构分析</span>
         </div>
         <div className="flex items-center gap-2 text-xs text-muted">
           <span className="flex items-center gap-1">
@@ -473,7 +480,8 @@ function ChanlunFooter({
           「开始分析」只读取本地数据；先点「同步分钟数据」可按当前日线窗口拉取原生 15 / 30 / 60 分钟K。
         </div>
       )}
-      <div ref={chartRef} className="h-[560px] w-full" />
+      {chartData && <div ref={chartRef} className="h-[560px] w-full" />}
+      </div>}
     </div>
   )
 }

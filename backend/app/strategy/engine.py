@@ -1218,7 +1218,9 @@ class StrategyEngine:
         snapshot["l3_grouping"] = {
             "kind": (
                 "tdx_industry"
-                if sector_map_source == "tushare_tdx_member_daily_snapshot"
+                if sector_map_source in {
+                    "tdx_member_daily_snapshot", "pytdx_881_current_observation"
+                }
                 else "industry"
             ),
             "level": market.get("wyckoff_sector_map_level", 1),
@@ -1280,16 +1282,20 @@ class StrategyEngine:
             rank_wyckoff_candidates,
         )
 
-        rank_context = (
-            rank_tdx_wyckoff_candidates
-            if sector_map_source == "tushare_tdx_member_daily_snapshot"
-            else rank_wyckoff_candidates
-        )
-        ranked_context_rows = rank_context(
-            context.repo,
-            as_of=context.as_of,
-            candidates=candidates,
-        )
+        if sector_map_source == "pytdx_881_current_observation":
+            # Current-only membership cannot support historical Sector/RS windows.
+            ranked_context_rows = candidates
+        else:
+            rank_context = (
+                rank_tdx_wyckoff_candidates
+                if sector_map_source == "tdx_member_daily_snapshot"
+                else rank_wyckoff_candidates
+            )
+            ranked_context_rows = rank_context(
+                context.repo,
+                as_of=context.as_of,
+                candidates=candidates,
+            )
         # Sector/RS remains a transparent research context only.  Do not let
         # its currently unvalidated forward-return relationship alter the
         # Wyckoff candidate order or the generic strategy score contract.
@@ -1306,10 +1312,10 @@ class StrategyEngine:
         # filter.  The frozen legacy strength blend remains an *unverified*
         # research ordering, never a Top-N membership gate.
         from app.services.right_side_candidates import (
+            VP_CONTEXT_VERSION,
             VP_RESEARCH_COVERAGE_LIMIT,
             industry_concentration,
             order_rows,
-            risk_route,
         )
         from app.services.volume_profile import (
             DataGranularity,
@@ -1325,19 +1331,19 @@ class StrategyEngine:
                 str(row.get("symbol") or ""),
             ),
         )
-        # Full minute VP is intentionally cost-bounded.  Coverage is a
-        # disclosed research enrichment only; candidates outside this subset
-        # remain formal rows with VP risk marked UNKNOWN.
+        # VP5 is a cost-bounded position observation, never a membership gate
+        # or a calibrated risk score. Uncovered candidates remain formal rows.
         vp_research_candidates = research_ranked_candidates[:VP_RESEARCH_COVERAGE_LIMIT]
         vp_service = VolumeProfileService(context.repo)
         vp_context = vp_service.prepare_batch_context(
             symbols=[str(row["symbol"]) for row in vp_research_candidates],
             as_of=context.as_of,
+            mode=VolumeProfileMode.SHORT_TERM,
         )
         vp_rows = vp_service.build_batch(
             vp_context,
             symbols=[str(row["symbol"]) for row in vp_research_candidates],
-            mode=VolumeProfileMode.FULL,
+            mode=VolumeProfileMode.SHORT_TERM,
         )
         rows = []
         for research_candidate_rank, candidate in enumerate(research_ranked_candidates, start=1):
@@ -1348,39 +1354,53 @@ class StrategyEngine:
                 row.pop("priority_level", "UNKNOWN"), "UNAVAILABLE"
             )
             row["research_candidate_rank"] = research_candidate_rank
-            row["research_candidate_score"] = row.get("strength_score")
-            row["research_candidate_score_status"] = "UNVERIFIED_RESEARCH"
+            row["research_candidate_score"] = (
+                None if sector_map_source == "pytdx_881_current_observation"
+                else row.get("strength_score")
+            )
+            row["research_candidate_score_status"] = (
+                "UNAVAILABLE_CURRENT_ONLY" if sector_map_source == "pytdx_881_current_observation"
+                else "UNVERIFIED_RESEARCH"
+            )
             # Keep the generic strategy-score contract empty.  The named
             # research field above is display-only and must not leak into
             # composite ranking, monitoring, or formal candidate selection.
             row["score"] = None
             profiles = vp_rows.get(str(row["symbol"]), {})
-            vp20, vp60 = profiles.get("vp20"), profiles.get("vp60")
+            vp5 = profiles.get("vp5")
             complete = bool(
-                vp20 and vp60
-                and vp20.quality == ProfileQuality.FULL
-                and vp60.quality == ProfileQuality.FULL
-                and vp20.data_granularity == DataGranularity.MINUTE_1M
-                and vp60.data_granularity == DataGranularity.MINUTE_1M
-                and not vp20.fallback_used and not vp60.fallback_used
-            )
-            vp20_extension = str(vp20.extension_context) if vp20 else None
-            vp60_extension = str(vp60.extension_context) if vp60 else None
-            vp20_position = str(vp20.position_context) if vp20 else None
-            vp60_position = str(vp60.position_context) if vp60 else None
-            row["vp_risk_bucket"], row["vp_risk_score"] = risk_route(
-                vp20_extension,
-                vp60_extension,
-                position20=vp20_position,
-                position60=vp60_position,
-                complete=complete,
+                vp5 and vp5.quality == ProfileQuality.FULL
+                and vp5.data_granularity == DataGranularity.MINUTE_1M
+                and not vp5.fallback_used
             )
             row.update({
-                "vp20_extension": vp20_extension, "vp60_extension": vp60_extension,
-                "vp20_position": vp20_position,
-                "vp60_position": vp60_position,
-                "vp20_acceptance": str(vp20.acceptance_context) if vp20 else None,
-                "vp60_acceptance": str(vp60.acceptance_context) if vp60 else None,
+                "vp_profile": "VP5",
+                "vp_context_version": VP_CONTEXT_VERSION,
+                "vp_risk_bucket": None,
+                "vp_risk_score": None,
+                "vp5_quality": str(vp5.quality) if vp5 else "NOT_COVERED",
+                "vp5_complete": complete,
+                "vp5_as_of": str(context.as_of),
+                "vp5_window_start": str(vp5.requested_start) if vp5 and vp5.requested_start else None,
+                "vp5_data_start": str(vp5.data_start) if vp5 and vp5.data_start else None,
+                "vp5_data_end": str(vp5.data_end) if vp5 and vp5.data_end else None,
+                "vp5_data_granularity": str(vp5.data_granularity) if vp5 else None,
+                "vp5_minute_coverage_ratio": vp5.minute_coverage_ratio if vp5 else None,
+                "vp5_expected_minute_bars": vp5.expected_minute_bars if vp5 else None,
+                "vp5_actual_minute_bars": vp5.actual_minute_bars if vp5 else None,
+                "vp5_quality_reasons": list(vp5.quality_reasons) if vp5 else [],
+                "vp5_unavailable_reason": vp5.unavailable_reason if vp5 else "not_in_research_coverage",
+                "vp5_poc": vp5.poc if vp5 else None,
+                "vp5_vah": vp5.vah if vp5 else None,
+                "vp5_val": vp5.val if vp5 else None,
+                "vp5_position": str(vp5.position_context) if vp5 else None,
+                "vp5_distance_to_vah_pct": vp5.distance_to_vah_pct if vp5 else None,
+                "vp5_distance_to_val_pct": vp5.distance_to_val_pct if vp5 else None,
+                "vp5_distance_to_vah_atr": vp5.distance_to_vah_atr if vp5 else None,
+                "vp5_distance_to_val_atr": (vp5.current_price - vp5.val) / vp5.atr_14
+                if vp5 and vp5.current_price is not None and vp5.val is not None and vp5.atr_14 else None,
+                **{f"vp5_{level}_change_{lag}d_pct": getattr(vp5, f"{level}_change_{lag}d_pct") if vp5 else None
+                   for level in ("poc", "vah", "val") for lag in (1, 3)},
                 "vp_research_covered": str(row["symbol"]) in vp_rows,
                 "timing_status": None,
                 "ranking_mode": "formal_l3_with_unverified_research_order",
@@ -1406,9 +1426,12 @@ class StrategyEngine:
                 "research_candidate_order_status": "UNVERIFIED_RESEARCH",
                 "vp_research_coverage_limit": VP_RESEARCH_COVERAGE_LIMIT,
                 "vp_research_coverage_count": len(vp_research_candidates),
-                "risk_distribution": {
-                    bucket: sum(row.get("vp_risk_bucket") == bucket for row in rows)
-                    for bucket in ("EXTREME", "HIGH", "MEDIUM", "LOW", "UNKNOWN")
+                "vp_profile": "VP5",
+                "vp_context_version": VP_CONTEXT_VERSION,
+                "vp5_risk_classification": "NOT_VALIDATED",
+                "vp5_quality_distribution": {
+                    quality: sum(row.get("vp5_quality") == quality for row in rows)
+                    for quality in ("FULL", "PARTIAL", "INSUFFICIENT", "UNAVAILABLE", "NOT_COVERED")
                 },
                 "industry_concentration": industry_concentration(rows),
             },

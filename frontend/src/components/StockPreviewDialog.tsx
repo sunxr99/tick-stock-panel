@@ -116,6 +116,8 @@ export function StockPreviewDialog({ symbol, name, onClose, triggerInfo, navList
   const [showMonitorEditor, setShowMonitorEditor] = useState(false)
   const [priceAlertDraft, setPriceAlertDraft] = useState<PriceAlertDraft | null>(null)
   const [maximized, setMaximized] = useState(false)
+  const [chartHeight, setChartHeight] = useState(420)
+  const chartDragRef = useRef<{ y: number; height: number } | null>(null)
   const qc = useQueryClient()
   const backdrop = useDialogBackdrop(onClose)
 
@@ -606,7 +608,7 @@ export function StockPreviewDialog({ symbol, name, onClose, triggerInfo, navList
               {view === 'daily' ? (
                 <StockPanel
                   symbol={symbol}
-                  height={420}
+                  height={chartHeight}
                   showIntraday
                   dateRange={dateRange}
                   priceLines={monitorPriceLines}
@@ -615,6 +617,8 @@ export function StockPreviewDialog({ symbol, name, onClose, triggerInfo, navList
                   prefetchSymbols={prefetchSymbols}
                   intradayDays={effectiveIntradayDays}
                   dailyKlineFlex="flex-[1.4]"
+                  resizableSplit
+                  showVolumeProfileControls
                 />
               ) : (
                 <>
@@ -635,10 +639,20 @@ export function StockPreviewDialog({ symbol, name, onClose, triggerInfo, navList
                 />
                 </>
               )}
-            </div>
-
-            {/* 扩展插槽: 对话框底部二开区 (无注册时不渲染) */}
-            <div className="shrink-0">
+              {view === 'daily' && (
+                <div role="separator" aria-label="拖动调整图表高度" aria-orientation="horizontal" tabIndex={0}
+                  aria-valuemin={280} aria-valuemax={900} aria-valuenow={chartHeight}
+                  className="mt-2 flex h-6 w-full cursor-ns-resize select-none items-center justify-center gap-2 rounded text-[11px] text-muted hover:bg-elevated hover:text-foreground touch-none"
+                  onPointerDown={event => { chartDragRef.current = { y: event.clientY, height: chartHeight }; event.currentTarget.setPointerCapture(event.pointerId) }}
+                  onPointerMove={event => { if (chartDragRef.current && event.currentTarget.hasPointerCapture(event.pointerId)) setChartHeight(Math.max(280, Math.min(900, chartDragRef.current.height + event.clientY - chartDragRef.current.y))) }}
+                  onPointerUp={event => { chartDragRef.current = null; event.currentTarget.releasePointerCapture(event.pointerId) }}
+                  onPointerCancel={() => { chartDragRef.current = null }}
+                  onKeyDown={event => { if (event.key === 'ArrowUp' || event.key === 'ArrowDown') { event.preventDefault(); setChartHeight(value => Math.max(280, Math.min(900, value + (event.key === 'ArrowDown' ? 20 : -20)))) } }}
+                >
+                  <span className="h-1 w-12 rounded-full bg-border" />
+                  拖动调整图高 · {chartHeight}px
+                </div>
+              )}
               <ExtensionSlot
                 name="stock-preview.footer"
                 context={{ symbol, name: name ?? null, view }}

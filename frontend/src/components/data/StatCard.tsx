@@ -1,5 +1,5 @@
 import { motion } from 'framer-motion'
-import { Loader2, CheckCircle2, Settings, Table2 } from 'lucide-react'
+import { Download, Loader2, CheckCircle2, Settings, Table2 } from 'lucide-react'
 import { formatNumber } from '@/lib/format'
 import { fmtDate } from '@/lib/format'
 import { MissingCapChip } from '@/lib/capability-labels'
@@ -21,6 +21,7 @@ export const CARD_META: Record<string, {
   minute:      { capKey: 'kline.minute.batch',      missingCapName: '分钟 K(批量)' },
   financials:  { capKey: 'financial',               missingCapName: '财务数据' },
   regime:      { capKey: '',                        missingCapName: '' },
+  tdx:         { capKey: '',                        missingCapName: '' },
 }
 
 export function Pill({ label, value }: { label: string; value: number | string }) {
@@ -93,7 +94,8 @@ export function StatCard({
   title, hint, stats, isInstrument = false, loading = false,
   active = false, done = false, skipped = false, stagePct = 0,
   tierKey, capLimits, customProvider,
-  auto, onSettings, onShowFields, settingsOpen, subLabel, localBadgeSuffix, fieldTabs,
+  auto, onSettings, settingsLabel, onShowFields, settingsOpen, subLabel, localBadgeSuffix, fieldTabs,
+  action, secondaryAction,
 }: {
   title: string
   hint: string
@@ -108,6 +110,7 @@ export function StatCard({
   capLimits?: Record<string, CapLimitValue>
   customProvider?: string | null
   onSettings?: () => void
+  settingsLabel?: string
   onShowFields?: (table?: string) => void
   settingsOpen?: boolean
   auto?: boolean
@@ -116,6 +119,18 @@ export function StatCard({
   // 多表字段入口: [{label: '维表', table: 'index_instruments'}, ...]
   // 提供时渲染多个图标按钮(每个对应一张表的字段说明); 否则回退到单个 onShowFields
   fieldTabs?: FieldTab[]
+  action?: {
+    label: string
+    onClick: () => void
+    disabled?: boolean
+    loading?: boolean
+  }
+  secondaryAction?: {
+    label: string
+    onClick: () => void
+    disabled?: boolean
+    loading?: boolean
+  }
 }) {
   const empty = loading || !stats || (stats.rows === 0 && !stats.trading_days && !stats.fields)
   const borderCls = active
@@ -228,12 +243,13 @@ export function StatCard({
           {onSettings && (
             <button
               onClick={(e) => { e.stopPropagation(); onSettings() }}
-              className={`p-0.5 rounded hover:bg-elevated transition-colors ${
+              className={`inline-flex items-center gap-1 p-0.5 rounded hover:bg-elevated transition-colors ${
                 settingsOpen ? 'text-accent' : 'text-secondary'
               }`}
-              title="设置"
+              title={settingsLabel ?? '设置'}
             >
               <Settings className="h-3.5 w-3.5" />
+              {settingsLabel && <span className="text-[11px]">{settingsLabel}</span>}
             </button>
           )}
         </div>
@@ -315,6 +331,33 @@ export function StatCard({
           </>
         )}
       </div>
+
+      {action && (
+        <div className="px-4 pb-4">
+          <button
+            type="button"
+            onClick={action.onClick}
+            disabled={action.disabled || action.loading}
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-btn border border-accent/30 bg-accent/8 px-2.5 py-1.5 text-xs font-medium text-accent transition-colors hover:bg-accent/15 disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {action.loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+            {action.label}
+          </button>
+        </div>
+      )}
+      {secondaryAction && (
+        <div className="px-4 pb-4 -mt-2">
+          <button
+            type="button"
+            onClick={secondaryAction.onClick}
+            disabled={secondaryAction.disabled || secondaryAction.loading}
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-btn border border-border bg-elevated/50 px-2.5 py-1.5 text-xs font-medium text-secondary transition-colors hover:bg-elevated disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {secondaryAction.loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+            {secondaryAction.label}
+          </button>
+        </div>
+      )}
 
       {active && stagePct > 0 && (
         <div className="h-1 bg-elevated overflow-hidden rounded-b-card">

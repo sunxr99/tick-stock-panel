@@ -120,7 +120,25 @@ def _load_tdx_wyckoff_context(
     hot_concepts = tdx_board_rotation.top_category_board_names(
         repo.store.data_dir, trade_date=as_of, category="concept", limit=top_n
     )
-    return industry_map, concept_map, hot_concepts, "tushare_tdx_member_daily_snapshot"
+    return industry_map, concept_map, hot_concepts, "tdx_member_daily_snapshot"
+
+
+def _load_pytdx_wyckoff_context(repo: KlineRepository, as_of: date) -> dict[str, list[str]]:
+    """Use only a complete 881 observation actually captured on as_of."""
+    from app.services.pytdx_board_capture import load_881_current_membership
+
+    frame = load_881_current_membership(repo.store.data_dir, trade_date=as_of)
+    if frame.is_empty():
+        return {}
+    labeled = frame.with_columns(pl.concat_str(
+        [pl.col("name"), pl.lit(" ["), pl.col("ts_code"), pl.lit("]")]
+    ).alias("_group"))
+    return {
+        str(row["con_code"]): [str(value) for value in row["_group"]]
+        for row in labeled.group_by("con_code").agg(
+            pl.col("_group").unique().sort()
+        ).iter_rows(named=True)
+    }
 
 
 @dataclass
@@ -536,13 +554,21 @@ class ScreenerService:
                 for strategy_id in strategy_ids
                 if engine.get(strategy_id).execution_backend == "wyckoff_funnel"
             )
-            if getattr(wyckoff_config, "sector_source", "tdx") == "tdx":
+            sector_source = getattr(wyckoff_config, "sector_source", "tdx")
+            if sector_source == "pytdx":
+                industry_map = _load_pytdx_wyckoff_context(self.repo, as_of)
+                concept_map, hot_concepts = {}, []
+                industry_source = "pytdx_881_current_observation"
+                market["wyckoff_sector_map_level"] = "TDX_FLAT"
+                market["wyckoff_concept_map_source"] = "unavailable"
+                market["wyckoff_hot_concepts_source"] = "unavailable"
+            elif sector_source == "tdx":
                 tdx_context = _load_tdx_wyckoff_context(
                     self.repo, as_of, int(wyckoff_config.top_n_sectors)
                 )
                 industry_map, concept_map, hot_concepts, industry_source = tdx_context
                 market["wyckoff_sector_map_level"] = "TDX_FLAT"
-                market["wyckoff_concept_map_source"] = "tushare_tdx_member_daily_snapshot"
+                market["wyckoff_concept_map_source"] = "tdx_member_daily_snapshot"
                 market["wyckoff_hot_concepts_source"] = "tushare_tdx_daily"
             else:
                 industry_map, industry_source = _load_wyckoff_industry_context(self.repo, as_of)

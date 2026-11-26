@@ -8,6 +8,20 @@ from app.api import screener as screener_api
 from app.services.screener import ScreenerResult
 
 
+def test_wyckoff_archive_key_tracks_vp_contract_without_mutating_overrides(monkeypatch):
+    from app.services import right_side_candidates, strategy_result_archive
+
+    inputs = dict(strategy_id="wyckoff_funnel", asset_type="stock", timeframe="1d", pool=None, params={}, overrides={})
+    legacy = strategy_result_archive.signature(**inputs)
+    current = screener_api._archive_signature(**inputs)
+    assert current != legacy
+    assert inputs["overrides"] == {}
+    monkeypatch.setattr(right_side_candidates, "VP_CONTEXT_VERSION", "next_vp_contract")
+    assert screener_api._archive_signature(**inputs) != current
+    inputs["strategy_id"] = "other_strategy"
+    assert screener_api._archive_signature(**inputs) == strategy_result_archive.signature(**inputs)
+
+
 class _CapturingScreenerService:
     calls: ClassVar[list[dict]] = []
 
@@ -158,3 +172,44 @@ def test_batch_summary_response_still_writes_full_cache(monkeypatch, tmp_path):
         "results": {"builtin_strategy": {"total": 0, "as_of": "2026-07-15"}},
     }
     assert written[0][2]["builtin_strategy"]["rows"] == []
+
+
+def test_single_daily_run_reuses_archive_until_forced(monkeypatch, tmp_path):
+    engine = _CapturingStrategyEngine()
+    request = _api_request(tmp_path, engine)
+    _install_api_fakes(monkeypatch)
+    monkeypatch.setattr(screener_api.strategy_config, "load_override", lambda *_args: {"params": {"threshold": 3.0}})
+
+    first = screener_api.run_preset(
+        screener_api.PresetRequest(strategy_id="builtin_strategy", as_of=date(2026, 7, 15)),
+        request,
+    )
+    second = screener_api.run_preset(
+        screener_api.PresetRequest(strategy_id="builtin_strategy", as_of=date(2026, 7, 15)),
+        request,
+    )
+    forced = screener_api.run_preset(
+        screener_api.PresetRequest(
+            strategy_id="builtin_strategy", as_of=date(2026, 7, 15), force_recompute=True,
+        ),
+        request,
+    )
+
+    assert first["archive"]["status"] == "computed"
+    assert second["archive"]["status"] == "hit"
+    assert forced["archive"]["status"] == "computed"
+    assert [call["kind"] for call in _CapturingStrategyEngine.calls] == ["run", "run"]
+
+
+def test_batch_daily_run_reuses_archives_until_forced(monkeypatch, tmp_path):
+    engine = _CapturingStrategyEngine()
+    request = _api_request(tmp_path, engine)
+    _install_api_fakes(monkeypatch)
+    monkeypatch.setattr(screener_api.strategy_config, "list_overrides", lambda *_args: {})
+
+    body = {"as_of": "2026-07-15", "strategy_ids": ["builtin_strategy"], "summary_only": True}
+    screener_api.run_all(request, body=body)
+    screener_api.run_all(request, body=body)
+    screener_api.run_all(request, body={**body, "force_recompute": True})
+
+    assert [call["kind"] for call in _CapturingStrategyEngine.calls] == ["run_all", "run_all"]

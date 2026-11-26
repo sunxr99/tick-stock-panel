@@ -31,8 +31,8 @@ _POOL_NAME_HINTS = {
 }
 
 
-def _find_universe_id(hints: list[str]) -> str | None:
-    """从 universes.list() 里按 name/id 子串匹配找一个 universe id。"""
+def _find_universe_id(hints: list[str], *, exact_id: str | None = None) -> str | None:
+    """Discover named pools; canonical IDs must never match derived universes."""
     try:
         tf = get_client()
         unis = tf.universes.list()
@@ -41,6 +41,10 @@ def _find_universe_id(hints: list[str]) -> str | None:
         return None
     for u in unis or []:
         item = u if isinstance(u, dict) else {"id": getattr(u, "id", ""), "name": getattr(u, "name", "")}
+        if exact_id is not None:
+            if item.get("id", "").casefold() == exact_id.casefold():
+                return item["id"]
+            continue
         haystack = (item.get("id", "") + " " + item.get("name", "")).lower()
         for h in hints:
             if h.lower() in haystack:
@@ -90,7 +94,7 @@ def _fetch_pool(pool_id: PoolId) -> list[str]:
 
     if pool_id == "CN_Equity_A":
         # 全 A — 优先直接用 CN_Equity_A universe (包含沪深京三市)
-        uid = _find_universe_id(["CN_Equity_A", "沪深京A股", "全A"])
+        uid = _find_universe_id(["CN_Equity_A", "沪深京A股", "全A"], exact_id="CN_Equity_A")
         if uid:
             try:
                 df = tf.quotes.get_by_universes([uid], as_dataframe=True)

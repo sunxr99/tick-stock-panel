@@ -1971,6 +1971,51 @@ class KlineRepository:
             return None
         return None
 
+    def get_tushare_minute_reference(self, day: date) -> pl.DataFrame:
+        """Read the same-source daily benchmark saved with published TS sessions."""
+        path = self.store.data_dir / "minute_reference_tushare" / f"date={day}" / "part.parquet"
+        required = {"symbol", "open", "high", "low", "close", "volume", "amount", "volume_scale"}
+        try:
+            frame = pl.read_parquet(path)
+            if not required.issubset(frame.columns) or frame["symbol"].n_unique() != frame.height:
+                return pl.DataFrame()
+            return frame.select(sorted(required))
+        except Exception:
+            # Missing/corrupt cache is a miss, never proof of completeness.
+            return pl.DataFrame()
+
+    def replace_minute_day_symbols(
+        self, day: date, frame: pl.DataFrame, *, tushare_reference: pl.DataFrame | None = None,
+    ) -> None:
+        """Publish validated complete stock sessions, preserving all other symbols."""
+        required = {"symbol", "datetime", "open", "high", "low", "close", "volume", "amount"}
+        if frame.is_empty():
+            return
+        if not required.issubset(frame.columns):
+            raise ValueError("分钟数据缺少必要字段")
+        if frame["datetime"].null_count() or frame["datetime"].dt.date().unique().to_list() != [day]:
+            raise ValueError("分钟数据必须属于指定交易日")
+        if frame.select("symbol", "datetime").is_duplicated().any():
+            raise ValueError("分钟数据存在重复时间")
+        out = self.store.data_dir / "kline_minute" / f"date={day}" / "part.parquet"
+        symbols = frame["symbol"].unique().to_list()
+        with self._write_lock:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            if out.exists():
+                existing = pl.read_parquet(out).filter(~pl.col("symbol").is_in(symbols))
+                frame = pl.concat([existing, frame], how="diagonal_relaxed")
+            self._atomic_write_parquet(frame.sort("symbol", "datetime"), out)
+            if tushare_reference is not None:
+                reference_path = self.store.data_dir / "minute_reference_tushare" / f"date={day}" / "part.parquet"
+                cached = self.get_tushare_minute_reference(day)
+                if not cached.is_empty():
+                    cached = cached.filter(~pl.col("symbol").is_in(tushare_reference["symbol"].to_list()))
+                    tushare_reference = pl.concat([cached, tushare_reference], how="diagonal_relaxed")
+                reference_path.parent.mkdir(parents=True, exist_ok=True)
+                # Publish after minutes: a crash can cause refetch, never a false
+                # completion based solely on a newer reference snapshot.
+                self._atomic_write_parquet(tushare_reference.sort("symbol"), reference_path)
+
     def list_minute_dates(self, start: date, end: date, asset_type: str = "stock") -> list[date]:
         """枚举 [start, end] 内存在的分钟K分区日 (目录名直读, 零 parquet 扫描)。
 

@@ -2,13 +2,14 @@ import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { api, type MinuteKlineRow } from '@/lib/api'
-import { QK } from '@/lib/queryKeys'
 import { klineMinuteQueryOptions } from '@/lib/kline'
 import { EChartsIntraday } from '@/components/EChartsIntraday'
+import { StockVolumeMigrationChart } from '@/components/StockVolumeMigrationChart'
 
 interface Props {
   symbol: string
   date: string | null
+  dailyBar?: { open: number; high: number; low: number; close: number }
   height?: number
   prevClose?: number
   className?: string
@@ -18,11 +19,15 @@ interface Props {
   priceLines?: { value: number; label?: string; color?: string }[]
   /** 自动刷新间隔(ms)。undefined/0 = 不轮询(默认)。个股对话框盘中实时刷新时传入。 */
   refetchIntervalMs?: number
+  /** 成交迁移副图使用的 VP 窗口，跟随日 K 上已应用的 VP 天数。 */
+  volumeProfileDays?: number
+  showVpDetails?: boolean
 }
 
 export function StockIntradayChart({
   symbol,
   date,
+  dailyBar,
   height = 520,
   prevClose,
   className,
@@ -31,6 +36,8 @@ export function StockIntradayChart({
   currentPrice,
   priceLines,
   refetchIntervalMs,
+  volumeProfileDays = 5,
+  showVpDetails = false,
 }: Props) {
   const qc = useQueryClient()
   const [minuteDismissed, setMinuteDismissed] = useState(false)
@@ -47,7 +54,8 @@ export function StockIntradayChart({
     mutationFn: () => api.syncMinuteSingle(symbol),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['kline-minute', symbol] })
-      qc.invalidateQueries({ queryKey: QK.klineMinute(symbol, date ?? '') })
+      qc.invalidateQueries({ queryKey: ['kline-minute-range', symbol] })
+      qc.invalidateQueries({ queryKey: ['stock-volume-profile', symbol] })
       setMinuteDismissed(false)
     },
   })
@@ -67,8 +75,8 @@ export function StockIntradayChart({
   if (!symbol || !date) return null
 
   return (
-    <div className={className} style={{ height, flexShrink: 0 }}>
-      {minute.isLoading && <div className="text-xs text-muted py-2">分时加载中…</div>}
+    <div className={className} style={{ minHeight: height, flexShrink: 0 }}>
+      {minute.isLoading && <div className="flex items-center justify-center text-xs text-muted" style={{ height }}>分时加载中…</div>}
       {!minute.isLoading && minuteRows.length === 0 && (
         <>
           {fetchMinute.isPending ? (
@@ -78,10 +86,10 @@ export function StockIntradayChart({
             </div>
           ) : isIndex ? (
             // 指数: 分钟K仅支持实时读取, 无落库获取入口
-            <div className="flex items-center justify-center h-full text-xs text-muted">指数暂无分钟数据</div>
+            <div className="flex items-center justify-center text-xs text-muted" style={{ height }}>指数暂无分钟数据</div>
           ) : sourceIsNone ? (
             // 数据源确认无此日分钟数据 (停牌/复牌延迟等): 静态提示 + 保留重试
-            <div className="flex flex-col items-center justify-center h-full gap-3">
+            <div className="flex flex-col items-center justify-center gap-3" style={{ height }}>
               <div className="text-xs text-muted">该日暂无分钟数据（数据源未提供）</div>
               <button
                 onClick={() => fetchMinute.mutate()}
@@ -91,7 +99,7 @@ export function StockIntradayChart({
               </button>
             </div>
           ) : minuteDismissed ? (
-            <div className="flex flex-col items-center justify-center h-full gap-3">
+            <div className="flex flex-col items-center justify-center gap-3" style={{ height }}>
               <div className="text-xs text-muted">暂无分钟数据</div>
               <button
                 onClick={() => setMinuteDismissed(false)}
@@ -101,7 +109,7 @@ export function StockIntradayChart({
               </button>
             </div>
           ) : (
-            <div className="flex flex-col items-center justify-center h-full gap-4">
+            <div className="flex flex-col items-center justify-center gap-4" style={{ height }}>
               <div className="text-sm text-foreground">是否立即获取最近5日分钟K？</div>
               <div className="flex items-center gap-3">
                 <button
@@ -127,6 +135,7 @@ export function StockIntradayChart({
           height={height}
           prevClose={prevClose}
           date={date}
+          dailyBar={dailyBar}
           priceLimit={minute.data?.price_limit ?? undefined}
           onPriceHover={onPriceHover}
           onPriceDoubleClick={onPriceDoubleClick}
@@ -134,6 +143,13 @@ export function StockIntradayChart({
           priceLines={priceLines}
         />
       )}
+      <StockVolumeMigrationChart
+        symbol={symbol}
+        asOf={date}
+        selectedDayRows={minuteRows}
+        days={volumeProfileDays}
+        showVpDetails={showVpDetails}
+      />
     </div>
   )
 }

@@ -149,4 +149,4 @@ def test_wyckoff_tdx_context_uses_881_fine_industry_memberships(monkeypatch) -> 
     assert industries["000001.SZ"] == ["Fine [881001.TDX]"]
     assert concepts["000001.SZ"] == ["AI [885001.TDX]"]
     assert hot == ["AI [885001.TDX]"]
-    assert source == "tushare_tdx_member_daily_snapshot"
+    assert source == "tdx_member_daily_snapshot"

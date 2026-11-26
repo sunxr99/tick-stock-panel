@@ -52,6 +52,22 @@ def _by_context(results):
     return {(result.symbol, result.sector_id): result for result in results}
 
 
+def test_rs_discloses_missing_peer_history_without_removing_valid_score(monkeypatch):
+    stocks, dates = _frames()
+    # Three peers keep the existing RS rank eligible even if one has a gap.
+    extra = stocks.filter(pl.col("symbol") == "AAB.SH").with_columns(pl.lit("AAC.SH").alias("symbol"))
+    stocks = pl.concat([stocks, extra]).filter(~((pl.col("symbol") == "AAB.SH") &
+                                              (pl.col("date") == dates[-2])))
+    mapping = pl.concat([_mapping(), pl.DataFrame({"_sym_up": ["AAC.SH"], "concept": ["Alpha"]})])
+    monkeypatch.setattr(relative_strength, "_load_concept_map_df", lambda *_: (mapping, 2))
+    rows = relative_strength.build_relative_strength(_Repo(stocks),
+        sector_ids=["concept:all:Alpha"], as_of=dates[-1], _include_state=False)
+    aaa = next(row for row in rows if row.symbol == "AAA.SH")
+    assert aaa.rs_score is not None
+    assert aaa.data_quality["status"] == "partial"
+    assert aaa.data_quality["sector_member_history_coverage"]["incomplete_dates"] == [dates[-2].isoformat()]
+
+
 def test_stock_vs_market_sector_and_rank_are_explainable(monkeypatch) -> None:
     stocks, dates = _frames()
     by_context = _by_context(_build(monkeypatch, stocks))

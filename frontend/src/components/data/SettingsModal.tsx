@@ -20,7 +20,7 @@ export function SettingsModal({ title, onClose, children }: { title: string; onC
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div className="p-5">
+        <div className="p-5 max-h-[80dvh] overflow-y-auto">
           {children}
         </div>
       </motion.div>

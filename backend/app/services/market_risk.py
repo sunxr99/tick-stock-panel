@@ -25,6 +25,12 @@ _INDEX_SPECS = {
     "csi_all": "000985.SH",
     "csi300": "000300.SH",
 }
+# 实时行情与历史日线的量额可能分别落为整数/浮点; 读取时固定计算口径。
+_RAW_KLINE_SCHEMA = {
+    "symbol": pl.String,
+    "date": pl.Date,
+    **dict.fromkeys(("open", "high", "low", "close", "volume", "amount"), pl.Float64),
+}
 
 
 def market_risk_path(data_dir: Path) -> Path:
@@ -100,7 +106,10 @@ def _history_start(trading_dates: list[date], start: date, lookback: int = 250) 
 def _raw_stock_frame(data_dir: Path, start: date, end: date) -> pl.DataFrame:
     path = data_dir / "kline_daily" / "**" / "*.parquet"
     return (
-        pl.scan_parquet(str(path))
+        pl.scan_parquet(
+            str(path), schema=_RAW_KLINE_SCHEMA, extra_columns="ignore",
+            cast_options=pl.ScanCastOptions(integer_cast="allow-float"),
+        )
         .filter(pl.col("date").is_between(start, end))
         .select(["symbol", "date", "open", "high", "low", "close", "volume", "amount"])
         .collect()
@@ -113,7 +122,10 @@ def _raw_index_frame(data_dir: Path, start: date, end: date) -> pl.DataFrame:
         return pl.DataFrame()
     path = base / "**" / "*.parquet"
     return (
-        pl.scan_parquet(str(path))
+        pl.scan_parquet(
+            str(path), schema=_RAW_KLINE_SCHEMA, extra_columns="ignore",
+            cast_options=pl.ScanCastOptions(integer_cast="allow-float"),
+        )
         .filter(
             pl.col("date").is_between(start, end)
             & pl.col("symbol").is_in(list(_INDEX_SPECS.values()))

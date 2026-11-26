@@ -85,11 +85,15 @@ export const QK = {
   // Kline
   kline:                (symbol: string, start: string, end: string, extColumns?: string) =>
                            ['kline', symbol, start, end, extColumns ?? ''] as const,
+  stockVolumeProfile:   (symbol: string, asOf: string, days: number) =>
+                           ['stock-volume-profile', symbol, asOf, days] as const,
   stockLevels:          (symbol: string, days?: number) => ['stock-levels', symbol, days ?? 120] as const,
   klineMinute:          (symbol: string, date: string) =>
                              ['kline-minute', symbol, date] as const,
-  klineMinuteRange:     (symbol: string, days: number) =>
-                             ['kline-minute-range', symbol, days] as const,
+  klineMinuteRange:     (symbol: string, days: number, asOf?: string) =>
+                             asOf
+                               ? ['kline-minute-range', symbol, days, asOf] as const
+                               : ['kline-minute-range', symbol, days] as const,
   indexDaily:           (symbol: string, start: string, end: string) =>
                              ['index-daily', symbol, start, end] as const,
   indexMinute:          (symbol: string, date: string) =>

@@ -67,6 +67,19 @@ def _rank(monkeypatch, sector, rs_rows, candidates):
     )
 
 
+def test_candidate_context_preserves_history_quality_metadata(monkeypatch):
+    sector = _sector(82.0, "ACCELERATING")
+    rs = _rs("AAA.SH", 88.0, "HIGH_AND_RISING")
+    candidates = [{"symbol": "AAA.SH"}]
+    baseline = _rank(monkeypatch, sector, [rs], candidates)[0]
+    sector.data_quality.update(status="partial", member_history_coverage={"incomplete_dates": ["2026-07-17"]})
+    actual = _rank(monkeypatch, sector, [rs], candidates)[0]
+    assert actual["sector_context"]["data_quality"]["status"] == "partial"
+    assert actual["ranking_status"] == "partial"
+    assert actual["strength_score"] == baseline["strength_score"]
+    assert actual["final_rank_score"] == baseline["final_rank_score"]
+
+
 def test_healthy_accelerating_candidate_outranks_exhausted_falling_candidate(monkeypatch) -> None:
     healthy_sector = _sector(82.0, "ACCELERATING")
     healthy_sector.sector_id = "industry:1:Healthy"

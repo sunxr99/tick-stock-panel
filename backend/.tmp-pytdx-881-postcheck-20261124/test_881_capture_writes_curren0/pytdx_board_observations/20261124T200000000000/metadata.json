@@ -1,0 +1,47 @@
+{
+  "source": "pytdx",
+  "observed_at": "2026-11-24T20:00:00+08:00",
+  "requested_trade_date": "2026-11-24",
+  "membership_date_verified": false,
+  "published_to_history": false,
+  "board_count": 1,
+  "member_rows": 2,
+  "nonempty_board_count": 1,
+  "member_limit_hit_boards": 0,
+  "boards_by_file": {
+    "block_gn.dat": 1
+  },
+  "industry_assignment_rows": 0,
+  "daily_status": "unavailable",
+  "daily_probe_errors": {},
+  "daily_amount_unit": "CNY",
+  "daily_vol_unit": "lots (100 shares)",
+  "daily_pct_change_unit": "percent",
+  "host": [
+    "example",
+    7709
+  ],
+  "files": {},
+  "output_dir": "E:\\myStockPanel\\myStockPanel\\tick-stock-panel\\backend\\.tmp-pytdx-881-postcheck-20261124\\test_881_capture_writes_curren0\\pytdx_board_observations\\20261124T200000000000",
+  "limitations": [
+    "成分文件无生效日期; observed_at 仅为北京时间采集时间",
+    "板块名称可能截断, 文件不含 88 指数代码; 不按名称拼接旧目录",
+    "tdxhy.cfg 分类代码不等于 881 细分行业指数代码",
+    "二进制格式每板块最多 400 个成员, 达到上限的板块可能截断",
+    "daily_probes 仅为代表性接口探测, 非全板块行情",
+    "88 指数目录含市场统计指数, 不能全部当成 Wyckoff 板块",
+    "881 成分接口仅返回查询时的当前成员, 无历史生效日期; 不发布到历史仓库"
+  ],
+  "index_directory_rows": 1,
+  "index_daily_rows": 1,
+  "index_daily_errors": {},
+  "index_daily_status": "complete",
+  "index_881_count": 1,
+  "index_881_daily_rows": 1,
+  "index_881_member_rows": 1,
+  "index_881_member_boards": 1,
+  "index_881_member_errors": {},
+  "index_881_status": "complete",
+  "index_881_members_observed_at": "2026-11-24T21:39:46.552584+08:00",
+  "index_881_members_source": "TDX MAC index members via pytdxdata"
+}

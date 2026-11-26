@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { type KlineRow } from '@/lib/api'
+import { api, type KlineRow } from '@/lib/api'
+import { QK } from '@/lib/queryKeys'
 import { klineDailyQueryOptions } from '@/lib/kline'
 import { storage } from '@/lib/storage'
 import {
@@ -46,6 +47,14 @@ interface Props {
   extColumns?: string
   /** 日K自动刷新间隔(ms)。undefined = 不轮询(默认)。个股对话框实时刷新时传入, 盘中今日蜡烛随之更新 */
   refetchIntervalMs?: number
+  /** 个股详情中按需计算分钟成交量分布。 */
+  showVolumeProfileControls?: boolean
+  /** 左侧日 K 当前选中的交易日，VP 以此日为截止日。 */
+  selectedVpDate?: string | null
+  /** 当前应用于右侧副图的 VP 交易日窗口。 */
+  volumeProfileDays?: number
+  /** 将已应用的 VP 窗口同步给个股详情右侧的成交迁移副图。 */
+  onVolumeProfileDaysChange?: (days: number | null) => void
 }
 
 function isValidRow(r: any): boolean {
@@ -122,9 +131,14 @@ export function StockDailyKChart({
   onPriceDoubleClick,
   extColumns,
   refetchIntervalMs,
+  showVolumeProfileControls = false,
+  selectedVpDate,
+  volumeProfileDays = 5,
+  onVolumeProfileDaysChange,
 }: Props) {
   const [activeIndicators, setActiveIndicators] = useState<string[]>(['vol'])
   const [showMarkers, setShowMarkers] = useState(true)
+  const [vpDaysInput, setVpDaysInput] = useState('5')
   const [volumeCompare, setVolumeCompare] = useState<VolumeCompareConfig>(() =>
     normalizeVolumeCompare(storage.stockVolumeCompare.get(DEFAULT_VOLUME_COMPARE)),
   )
@@ -134,6 +148,22 @@ export function StockDailyKChart({
   const kline = useQuery({ ...klineDailyQueryOptions(symbol, dateRange, extColumns), enabled: !!symbol, refetchInterval: refetchIntervalMs })
 
   const rows = useMemo(() => toOHLC(kline.data?.rows ?? []), [kline.data?.rows])
+  const vpAsOf = selectedVpDate
+    ? rows.some(row => row.date === selectedVpDate) ? selectedVpDate : ''
+    : rows.at(-1)?.date ?? ''
+  const vp = useQuery({
+    queryKey: QK.stockVolumeProfile(symbol, vpAsOf, volumeProfileDays),
+    queryFn: () => api.stockVolumeProfile(symbol, vpAsOf, volumeProfileDays),
+    enabled: showVolumeProfileControls && !!symbol && !!vpAsOf,
+    staleTime: 5 * 60_000,
+    retry: false,
+  })
+  const calculateVp = (days: number) => {
+    if (!Number.isInteger(days) || days < 1 || days > 60) return
+    setVpDaysInput(String(days))
+    onVolumeProfileDaysChange?.(days)
+    if (volumeProfileDays === days) void vp.refetch()
+  }
   const stockInfo = kline.data?.stock_info
   const limitMarkers = useMemo(() => buildLimitUpMarkers(kline.data?.rows ?? []), [kline.data?.rows])
   const allMarkers = useMemo(() => [
@@ -165,6 +195,40 @@ export function StockDailyKChart({
 
   return (
     <div className={className} style={{ minHeight: chartHeight }}>
+      {showVolumeProfileControls && (
+        <div className="flex flex-wrap items-center gap-1.5 px-1 pb-1 text-[11px]">
+          <span className="text-muted">成交量分布</span>
+          <span className="text-muted">截至 {vpAsOf || '—'}</span>
+          {[5, 10].map(days => (
+            <button key={days} type="button" onClick={() => calculateVp(days)}
+              className={`rounded px-2 py-1 hover:text-foreground ${volumeProfileDays === days ? 'bg-accent/20 text-accent' : 'bg-elevated text-secondary'}`}
+              aria-pressed={volumeProfileDays === days}
+              aria-label={`计算 VP${days}`}>
+              VP{days}
+            </button>
+          ))}
+          <label className="flex items-center gap-1 text-muted">
+            交易日
+            <input type="number" min={1} max={60} step={1} value={vpDaysInput}
+              onChange={event => {
+                const value = event.target.value
+                setVpDaysInput(value)
+                const days = Number(value)
+                if (Number.isInteger(days) && days >= 1 && days <= 60) onVolumeProfileDaysChange?.(days)
+              }}
+              className="w-14 rounded border border-border bg-base px-1.5 py-0.5 text-foreground" />
+          </label>
+          <button type="button" onClick={() => calculateVp(Number(vpDaysInput))}
+            disabled={!vpAsOf || !Number.isInteger(Number(vpDaysInput)) || Number(vpDaysInput) < 1 || Number(vpDaysInput) > 60 || vp.isFetching}
+            className="rounded bg-accent/15 px-2 py-1 text-accent hover:bg-accent/25 disabled:opacity-40">
+            {vp.isFetching ? '计算中…' : '计算并显示'}
+          </button>
+          {volumeProfileDays !== 5 && <button type="button" onClick={() => { setVpDaysInput('5'); onVolumeProfileDaysChange?.(5) }} className="text-muted hover:text-foreground">恢复 VP5</button>}
+          {vp.data && <span className="text-muted">VP{vp.data.days} · {vp.data.quality === 'FULL' ? '完整' : vp.data.quality === 'PARTIAL' ? '部分分钟数据' : '不可用'}{vp.data.minute_coverage_ratio != null ? ` · 覆盖 ${Math.min(100, vp.data.minute_coverage_ratio * 100).toFixed(1)}%` : ''}</span>}
+          {vp.data && !['FULL', 'PARTIAL'].includes(vp.data.quality) && <span className="text-amber-500">{vp.data.unavailable_reason === 'insufficient_daily_trading_history' ? '日线交易日不足' : vp.data.unavailable_reason === 'missing_as_of_daily_bar' ? '当日日线尚未落库' : '分钟数据不足，无法绘制'}</span>}
+          {vp.isError && <span className="text-danger">VP 计算失败：{vp.error instanceof Error ? vp.error.message : '请重试'}</span>}
+        </div>
+      )}
       {showIndicatorControls && rows.length > 0 && (
         <div className="flex items-center gap-1.5 px-1 pb-0.5">
           {SUB_CHARTS.map(ind => (

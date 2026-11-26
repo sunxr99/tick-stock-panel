@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from app.db_safe import is_valid_ext_ident, quote_ident
-from app.services import strategy_cache
+from app.services import strategy_cache, strategy_result_archive
 from app.services.screener import ScreenerService
 from app.strategy import config as strategy_config
 
@@ -41,6 +41,7 @@ class PresetRequest(BaseModel):
     ext_columns: Optional[str] = None
     asset_type: str = "stock"
     timeframe: str = "1d"
+    force_recompute: bool = False
 
 
 def _safe(result_dict: dict) -> dict:
@@ -226,6 +227,38 @@ def _update_cache_strategy(data_dir, as_of: str, strategy_id: str, safe_data: di
         strategy_cache.write_cache(data_dir, as_of, results)
 
 
+def _archive_signature(
+    *,
+    strategy_id: str,
+    asset_type: str,
+    timeframe: str,
+    pool: list[str] | None,
+    params: dict,
+    overrides: dict,
+) -> str:
+    if strategy_id == "wyckoff_funnel":
+        from app.services.right_side_candidates import VP_CONTEXT_VERSION
+
+        # A new observation contract must not reuse a VP20/60 archive. Old
+        # files remain intact and cached historical rows retain their labels.
+        overrides = {**overrides, "_vp_context_version": VP_CONTEXT_VERSION}
+    return strategy_result_archive.signature(
+        strategy_id=strategy_id,
+        asset_type=asset_type,
+        timeframe=timeframe,
+        pool=pool,
+        params=params,
+        overrides=overrides,
+    )
+
+
+def _with_archive(result: dict, archive: dict | None) -> dict:
+    """Expose archive provenance without writing transient metadata back to disk."""
+    if archive is None:
+        return result
+    return {**result, "archive": archive}
+
+
 @router.get("/strategies")
 def strategies(
     request: Request,
@@ -298,6 +331,25 @@ def run_preset(req: PresetRequest, request: Request):
         if engine.get(req.strategy_id).meta.get("research_only"):
             raise ValueError(f"unknown strategy: {req.strategy_id}")
         params = dict(overrides.get("params") or {})
+        archive_signature = _archive_signature(
+            strategy_id=req.strategy_id,
+            asset_type=req.asset_type,
+            timeframe=req.timeframe,
+            pool=req.pool,
+            params=params,
+            overrides=overrides or {},
+        )
+        if req.timeframe == "1d" and not req.force_recompute:
+            archived = strategy_result_archive.read_result(
+                data_dir,
+                as_of=str(as_of),
+                strategy_id=req.strategy_id,
+                input_signature=archive_signature,
+            )
+            if archived is not None:
+                archived_result, archive_meta = archived
+                ext_values = _load_ext_value_maps(repo, req.ext_columns)
+                return _result_with_ext(_with_archive(archived_result, archive_meta), ext_values)
         context = svc.build_strategy_context(
             engine,
             as_of,
@@ -318,12 +370,25 @@ def run_preset(req: PresetRequest, request: Request):
         raise HTTPException(status_code=status_code, detail=str(e)) from e
 
     safe_data = _safe(asdict(result))
+    safe_data["as_of"] = str(as_of)
+    archive_meta = None
+    if req.timeframe == "1d":
+        try:
+            archive_meta = strategy_result_archive.write_result(
+                data_dir,
+                as_of=str(as_of),
+                strategy_id=req.strategy_id,
+                input_signature=archive_signature,
+                result=safe_data,
+            )
+        except OSError:
+            logger.exception("failed to archive strategy result: %s", req.strategy_id)
     # 分钟周期结果不写入盘后缓存 (strategy_cache 是日线语义, as_of/updated_at
     # 混入分钟结果会污染页面秒加载路径)。
     if req.timeframe == "1d":
         _update_cache_strategy(data_dir, str(as_of), req.strategy_id, safe_data)
 
-    return _result_with_ext(safe_data, ext_values)
+    return _result_with_ext(_with_archive(safe_data, archive_meta), ext_values)
 
 
 def _cached_with_realtime(request: Request) -> dict:
@@ -557,25 +622,56 @@ def run_all(request: Request, body: Optional[dict] = None):
         for sid in all_ids
     }
     overrides_map = {sid: all_overrides.get(sid, {}) for sid in all_ids}
-    try:
-        context = svc.build_strategy_context(
-            engine,
-            as_of,
-            all_ids,
-            timeframe=timeframe,
-            params_map=params_map,
-            overrides_map=overrides_map,
-        )
-        engine_results = engine.run_all(
-            context,
-            params_map=params_map,
-            overrides_map=overrides_map,
-            strategy_ids=all_ids,
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-
     results: dict[str, dict] = {}
+    archive_meta: dict[str, dict] = {}
+    signatures = {
+        sid: _archive_signature(
+            strategy_id=sid,
+            asset_type=asset_type,
+            timeframe=timeframe,
+            pool=None,
+            params=params_map[sid],
+            overrides=overrides_map[sid],
+        )
+        for sid in all_ids
+    }
+    force_recompute = body.get("force_recompute") is True
+    missing_ids: list[str] = []
+    if timeframe == "1d" and not force_recompute:
+        for sid in all_ids:
+            archived = strategy_result_archive.read_result(
+                data_dir,
+                as_of=str(as_of),
+                strategy_id=sid,
+                input_signature=signatures[sid],
+            )
+            if archived is None:
+                missing_ids.append(sid)
+            else:
+                results[sid], archive_meta[sid] = archived
+    else:
+        missing_ids = list(all_ids)
+
+    engine_results = {}
+    if missing_ids:
+        try:
+            context = svc.build_strategy_context(
+                engine,
+                as_of,
+                missing_ids,
+                timeframe=timeframe,
+                params_map={sid: params_map[sid] for sid in missing_ids},
+                overrides_map={sid: overrides_map[sid] for sid in missing_ids},
+            )
+            engine_results = engine.run_all(
+                context,
+                params_map={sid: params_map[sid] for sid in missing_ids},
+                overrides_map={sid: overrides_map[sid] for sid in missing_ids},
+                strategy_ids=missing_ids,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
     for sid, result in engine_results.items():
         if sid == "wyckoff_funnel":
             from app.services.wyckoff_research_snapshot import capture_wyckoff_research_snapshot
@@ -587,13 +683,20 @@ def run_all(request: Request, body: Optional[dict] = None):
             except Exception:
                 logger.exception("Wyckoff research snapshot capture failed")
                 result.evidence["research_snapshot"] = {"status": "capture_failed"}
-        safe_rows = _safe(asdict(result)).get("rows", [])
-        results[sid] = {
-            "total": result.total,
-            "as_of": str(as_of),
-            "rows": safe_rows,
-            "evidence": _safe(asdict(result)).get("evidence", {}),
-        }
+        safe_result = _safe(asdict(result))
+        safe_result["as_of"] = str(as_of)
+        results[sid] = safe_result
+        if timeframe == "1d":
+            try:
+                archive_meta[sid] = strategy_result_archive.write_result(
+                    data_dir,
+                    as_of=str(as_of),
+                    strategy_id=sid,
+                    input_signature=signatures[sid],
+                    result=safe_result,
+                )
+            except Exception:
+                logger.exception("strategy result archive write failed: %s", sid)
 
     elapsed = (time.perf_counter() - t_total) * 1000
     logger.info("run_all: total took %.1fms (%d strategies)", elapsed, len(all_ids))
@@ -615,7 +718,13 @@ def run_all(request: Request, body: Optional[dict] = None):
         }
 
     ext_values = _load_ext_value_maps(repo, body.get("ext_columns"))
-    return {"as_of": str(as_of), "results": _results_with_ext(results, ext_values)}
+    return {
+        "as_of": str(as_of),
+        "results": _results_with_ext(
+            {sid: _with_archive(result, archive_meta.get(sid)) for sid, result in results.items()},
+            ext_values,
+        ),
+    }
 
 
 @router.get("/limit-ladder")

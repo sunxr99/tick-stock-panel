@@ -214,6 +214,21 @@ export interface PriceLimitInfo {
   source: 'rule' | 'instrument'
 }
 
+export interface StockVolumeProfile {
+  symbol: string
+  days: number
+  as_of: string
+  requested_start: string | null
+  data_start: string | null
+  data_end: string | null
+  quality: 'FULL' | 'PARTIAL' | 'INSUFFICIENT' | 'UNAVAILABLE'
+  unavailable_reason: string | null
+  minute_coverage_ratio: number | null
+  poc: number | null
+  vah: number | null
+  val: number | null
+}
+
 export interface KlineRow {
   symbol?: string
   date: string
@@ -329,6 +344,35 @@ export interface StrategyLoadError {
   error: string
 }
 
+/** VP5 is a descriptive minute observation; it has no calibrated risk score. */
+export interface Vp5ObservationFields {
+  vp_profile?: string
+  vp5_quality?: 'FULL' | 'PARTIAL' | 'INSUFFICIENT' | 'UNAVAILABLE' | 'NOT_COVERED'
+  vp5_complete?: boolean
+  vp5_as_of?: string | null
+  vp5_window_start?: string | null
+  vp5_data_start?: string | null
+  vp5_data_end?: string | null
+  vp5_minute_coverage_ratio?: number | null
+  vp5_expected_minute_bars?: number | null
+  vp5_actual_minute_bars?: number | null
+  vp5_unavailable_reason?: string | null
+  vp5_poc?: number | null
+  vp5_vah?: number | null
+  vp5_val?: number | null
+  vp5_position?: string | null
+  vp5_distance_to_vah_pct?: number | null
+  vp5_distance_to_val_pct?: number | null
+  vp5_distance_to_vah_atr?: number | null
+  vp5_distance_to_val_atr?: number | null
+  vp5_poc_change_1d_pct?: number | null
+  vp5_poc_change_3d_pct?: number | null
+  vp5_vah_change_1d_pct?: number | null
+  vp5_vah_change_3d_pct?: number | null
+  vp5_val_change_1d_pct?: number | null
+  vp5_val_change_3d_pct?: number | null
+}
+
 export interface ScreenerResult {
   as_of: string
   strategy: string | null
@@ -336,11 +380,13 @@ export interface ScreenerResult {
   total: number
   elapsed_ms: number
   evidence?: Record<string, unknown>
+  archive?: { status: 'hit' | 'computed'; path: string }
 }
 
 export interface ScreenerResultSummary {
   total: number
   as_of: string
+  archive?: { status: 'hit' | 'computed'; path: string }
 }
 
 export interface ScreenerCachedSummary {
@@ -2317,6 +2363,11 @@ export const api = {
         : `/api/kline/daily?symbol=${encodeURIComponent(symbol)}&days=${days}`)
       + (extColumns ? `&ext_columns=${encodeURIComponent(extColumns)}` : ''),
     ),
+  stockVolumeProfile: (symbol: string, asOf: string, days: number) =>
+    request<StockVolumeProfile>(
+      `/api/kline/volume-profile?symbol=${encodeURIComponent(symbol)}&as_of=${encodeURIComponent(asOf)}&days=${days}`,
+      { quiet: true },
+    ),
   klineDailyBatch: (symbols: string[], days = 12) =>
     request<{ data: Record<string, KlineRow[]> }>('/api/kline/daily-batch', {
       method: 'POST',
@@ -2352,7 +2403,7 @@ export const api = {
     }>(
       `/api/kline/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}${live ? '&live=1' : ''}`,
     ),
-  klineMinuteRange: (symbol: string, days = 10) =>
+  klineMinuteRange: (symbol: string, days = 10, asOf?: string) =>
     request<{
       symbol: string
       name?: string
@@ -2361,7 +2412,7 @@ export const api = {
       sessions: MinuteKlineSession[]
       source: 'local' | 'none'
     }>(
-      `/api/kline/minute-range?symbol=${encodeURIComponent(symbol)}&days=${days}`,
+      `/api/kline/minute-range?symbol=${encodeURIComponent(symbol)}&days=${days}${asOf ? `&as_of=${encodeURIComponent(asOf)}` : ''}`,
     ),
   indexDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }) =>
     request<{
@@ -2406,6 +2457,11 @@ export const api = {
     request<{ status: string; symbol: string; rows: number }>('/api/kline/sync_minute_single', {
       method: 'POST',
       body: JSON.stringify({ symbol, ...(days != null ? { days } : {}) }),
+    }),
+  syncTushareMinute: (startDate: string, endDate: string, forceDates: string[] = []) =>
+    request<{ job_id: string; reused: boolean }>('/api/pipeline/tushare-minute', {
+      method: 'POST',
+      body: JSON.stringify({ start_date: startDate, end_date: endDate, force_dates: forceDates }),
     }),
   syncCzscMinutes: (symbol: string, dailyDays = 250) =>
     request<{ status: string; job_id: string; symbol: string; daily_start?: string; daily_end?: string }>('/api/kline/sync_czsc_minutes', {
@@ -2547,19 +2603,19 @@ export const api = {
   },
   wyckoffChartData: (symbol: string) =>
     request<WyckoffChartData>(`/api/strategies/wyckoff/${encodeURIComponent(symbol)}`, { quiet: true }),
-  screenerRunPreset: (strategy_id: string, pool?: string[], asOf?: string, extColumns?: string, assetType: 'stock' | 'etf' = 'stock', timeframe: '1d' | '1m' = '1d') =>
+  screenerRunPreset: (strategy_id: string, pool?: string[], asOf?: string, extColumns?: string, assetType: 'stock' | 'etf' = 'stock', timeframe: '1d' | '1m' = '1d', forceRecompute = false) =>
     request<ScreenerResult>('/api/screener/run_preset', {
       method: 'POST',
-      body: JSON.stringify({ strategy_id, pool, as_of: asOf ?? null, ext_columns: extColumns || null, asset_type: assetType, timeframe }),
+      body: JSON.stringify({ strategy_id, pool, as_of: asOf ?? null, ext_columns: extColumns || null, asset_type: assetType, timeframe, force_recompute: forceRecompute }),
     }),
   screenerRunCustom: (conditions: string[], orderBy?: string, limit = 30, pool?: string[], extColumns?: string, assetType: 'stock' | 'etf' = 'stock') =>
     request<ScreenerResult>('/api/screener/run', {
       method: 'POST',
       body: JSON.stringify({ conditions, order_by: orderBy, limit, pool, ext_columns: extColumns || null, asset_type: assetType }),
     }),
-  screenerRunAll: (asOf?: string, strategyIds?: string[], assetType: 'stock' | 'etf' = 'stock') =>
+  screenerRunAll: (asOf?: string, strategyIds?: string[], assetType: 'stock' | 'etf' = 'stock', forceRecompute = false) =>
     request<{ as_of: string | null; results: Record<string, ScreenerResultSummary> }>(
-      '/api/screener/run_all', { method: 'POST', body: JSON.stringify({ as_of: asOf ?? null, strategy_ids: strategyIds ?? null, asset_type: assetType, timeframe: '1d', summary_only: true }) },
+      '/api/screener/run_all', { method: 'POST', body: JSON.stringify({ as_of: asOf ?? null, strategy_ids: strategyIds ?? null, asset_type: assetType, timeframe: '1d', summary_only: true, force_recompute: forceRecompute }) },
     ),
   screenerCachedSummary: () =>
     request<ScreenerCachedSummary>('/api/screener/cached-summary'),
@@ -2824,6 +2880,12 @@ export const api = {
 
   pipelineRun: () => request<{ job_id: string; reused: boolean }>(
     '/api/pipeline/run', { method: 'POST' },
+  ),
+  pipelineTdxRefresh: (source: 'pytdx' | 'tushare' = 'pytdx') => request<{ job_id: string; reused: boolean }>(
+    `/api/pipeline/tdx?source=${source}`, { method: 'POST' },
+  ),
+  pipelineTdxFullRefresh: () => request<{ job_id: string; reused: boolean }>(
+    '/api/pipeline/tdx/full', { method: 'POST' },
   ),
   pipelineJob: (id: string) => request<PipelineJob>(`/api/pipeline/jobs/${id}`),
   /** 手动停止一个 running/pending 的同步任务 (协作式: 当前分块完成后线程自行退出) */
@@ -3559,7 +3621,29 @@ export interface PipelineJob {
     index_daily_rows?: number
     market_risk_days?: number
     minute_rows: number
+    minute_provider?: string
+    minute_skipped_dates?: string[]
+    minute_source_difference_count?: number
+    minute_workers?: number
+    minute_requests?: number
+    minute_retries?: number
+    minute_rate_limits?: number
+    minute_completed_dates?: string[]
+    minute_failed_dates?: string[]
+    minute_unprocessed_dates?: string[]
     skipped_stages?: string[]
+    tdx_trade_dates?: string[]
+    tdx_latest_trade_date?: string | null
+    tdx_member_rows?: number
+    tdx_board_rows?: number
+    tdx_source?: 'pytdx_direct' | 'tushare_tdx_index_tdx_daily_tdx_member'
+    tdx_board_snapshot?: {
+      tdx_latest_trade_date: string | null
+      tdx_source: 'pytdx_direct'
+      tdx_board_rows: number
+      tdx_member_rows: number
+      tdx_snapshot_scope?: 'fine_industry' | 'full'
+    }
   } | null
   error: string | null
 }
@@ -3582,6 +3666,13 @@ interface InstrumentsStats {
   named: number
 }
 
+interface TdxStats extends TableStats {
+  board_count: number
+  industry_board_count: number
+  resonance_industry_board_count: number
+  snapshot_scope?: 'full' | 'fine_industry'
+}
+
 export interface DataStatus {
   daily: TableStats | null
   enriched: TableStats | null
@@ -3595,6 +3686,7 @@ export interface DataStatus {
   adj_factor: TableStats | null
   instruments: InstrumentsStats | null
   financials: { rows: number; tables: Record<string, { rows: number; symbols: number }> } | null
+  tdx: TdxStats | null
   storage: {
     daily_files: number
     daily_size_mb: number
@@ -3624,6 +3716,8 @@ export interface DataStatus {
     financials_size_mb?: number
     ext_data_files?: number
     ext_data_size_mb?: number
+    tdx_files?: number
+    tdx_size_mb?: number
     total_size_mb: number
   }
   next_pipeline_run: string | null

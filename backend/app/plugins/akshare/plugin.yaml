@@ -1,0 +1,11 @@
+# AKShare 内置可选数据源插件。
+# 仅接入东方财富 A 股 1 分钟历史接口；接口限制为最近 5 个交易日、原始价。
+name: akshare
+display_name: "AKShare (Sina minute)"
+runtime: python
+entry: app.plugins.akshare.provider:AkShareProvider
+check: app.plugins.akshare.provider:availability
+datasets: [minute, full_minute]
+description: "通过 AKShare 拉取新浪 A 股 1 分钟原始K线；按标的并发请求并写入本地分钟仓库。"
+install_hint: "点击安装以安装 akshare。"
+homepage: "https://akshare.akfamily.xyz/"

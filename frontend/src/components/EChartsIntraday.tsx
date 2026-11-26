@@ -21,6 +21,8 @@ interface Props {
   height?: number
   prevClose?: number
   date?: string
+  /** Selected date's daily OHLC, used for the date-level summary above the intraday chart. */
+  dailyBar?: { open: number; high: number; low: number; close: number }
   priceLimit?: PriceLimitInfo
   onPriceHover?: (price: number | null) => void
   onPriceDoubleClick?: (price: number, currentPrice: number) => void
@@ -401,6 +403,7 @@ export function EChartsIntraday({
   height = 320,
   prevClose,
   date,
+  dailyBar,
   priceLimit,
   onPriceHover,
   onPriceDoubleClick,
@@ -538,11 +541,16 @@ export function EChartsIntraday({
   }, [])
 
   const d = infoIdx >= 0 && infoIdx < data.length ? data[infoIdx] : null
+  const summary = dailyBar ?? d
   const avg = d != null ? avgPrices[infoIdx] : null
   const chg = d && prevClose != null ? d.close - prevClose : null
   const isUp = chg != null ? chg > 0 : true
   const isFlat = chg != null ? chg === 0 : false
   const priceClr = isFlat ? '#A1A1AA' : isUp ? '#C74040' : '#2D9B65'
+  const summaryChg = summary && prevClose != null ? summary.close - prevClose : chg
+  const summaryColor = summaryChg == null
+    ? priceClr
+    : summaryChg === 0 ? '#A1A1AA' : summaryChg > 0 ? '#C74040' : '#2D9B65'
 
   return (
     <div className="w-full">
@@ -576,17 +584,17 @@ export function EChartsIntraday({
         {/* 第一行: 日期 + OHLC */}
         <div className="flex items-center gap-x-2 px-2 font-mono text-[11px] select-none flex-wrap" style={{ height: 20 }}>
           {!d && <span className="text-muted">—</span>}
-          {d && (
+          {summary && (
             <>
-              {date && <span className="text-muted">{date}</span>}
+              {date && <span className="text-muted" title="以下为选中日期的日线 OHLC">{date} 日线</span>}
               <span className="text-muted">开</span>
-              <span style={{ color: priceClr }}>{d.open != null ? d.open.toFixed(2) : '—'}</span>
+              <span style={{ color: summaryColor }}>{summary.open != null ? summary.open.toFixed(2) : '—'}</span>
               <span className="text-muted">高</span>
-              <span style={{ color: priceClr }}>{d.high.toFixed(2)}</span>
+              <span style={{ color: summaryColor }}>{summary.high.toFixed(2)}</span>
               <span className="text-muted">低</span>
-              <span style={{ color: priceClr }}>{d.low.toFixed(2)}</span>
+              <span style={{ color: summaryColor }}>{summary.low.toFixed(2)}</span>
               <span className="text-muted">收</span>
-              <span style={{ color: priceClr }} className="font-semibold">{d.close.toFixed(2)}</span>
+              <span style={{ color: summaryColor }} className="font-semibold">{summary.close.toFixed(2)}</span>
             </>
           )}
         </div>

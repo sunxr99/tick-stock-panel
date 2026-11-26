@@ -26,9 +26,14 @@ if TYPE_CHECKING:
 
 
 class ProfileType(StrEnum):
+    VP5 = "VP5"
+    VP_CUSTOM = "VP_CUSTOM"
     VP20 = "VP20"
     VP60 = "VP60"
     WYCKOFF_RANGE = "WYCKOFF_RANGE"
+
+
+_FIXED_PROFILE_DAYS = {ProfileType.VP5: 5, ProfileType.VP20: 20, ProfileType.VP60: 60}
 
 
 class AllocationMode(StrEnum):
@@ -98,6 +103,7 @@ class VolumeProfileMode(StrEnum):
 
     LITE = "VP_LITE"
     FULL = "VP_FULL"
+    SHORT_TERM = "VP_SHORT_TERM"
 
 
 @dataclass(frozen=True)
@@ -119,6 +125,7 @@ class VolumeProfileRequest:
     range_start: date | None = None
     range_confirmed_at: date | None = None
     allow_daily_fallback: bool = True
+    window_days: int | None = None
 
 
 @dataclass(frozen=True)
@@ -646,6 +653,10 @@ class VolumeProfileEngine:
             if distance is not None and abs(distance) <= 0.5:
                 proximity.append(state)
         positioned = replace(result, position_context=position, proximity_contexts=tuple(proximity))
+        if result.profile_type in {ProfileType.VP5, ProfileType.VP_CUSTOM}:
+            # The legacy proximity/extension thresholds have not been validated
+            # for five-day profiles. Keep short-term output descriptive.
+            return replace(positioned, proximity_contexts=())
         return replace(positioned, extension_context=VolumeProfileEngine._extension_state(positioned))
 
     @staticmethod
@@ -654,6 +665,21 @@ class VolumeProfileEngine:
         prior_1d: VolumeProfileResult | None,
         prior_3d: VolumeProfileResult | None,
     ) -> VolumeProfileResult:
+        if current.profile_type in {ProfileType.VP5, ProfileType.VP_CUSTOM}:
+            def change(previous: VolumeProfileResult | None, field: str) -> float | None:
+                if current.quality != ProfileQuality.FULL or previous is None or previous.quality != ProfileQuality.FULL:
+                    return None
+                return _pct_change(getattr(current, field), getattr(previous, field))
+
+            return replace(
+                current,
+                poc_change_1d_pct=change(prior_1d, "poc"),
+                poc_change_3d_pct=change(prior_3d, "poc"),
+                vah_change_1d_pct=change(prior_1d, "vah"),
+                vah_change_3d_pct=change(prior_3d, "vah"),
+                val_change_1d_pct=change(prior_1d, "val"),
+                val_change_3d_pct=change(prior_3d, "val"),
+            )
         poc_1d = _pct_change(current.poc, prior_1d.poc) if prior_1d else None
         poc_3d = _pct_change(current.poc, prior_3d.poc) if prior_3d else None
         vah_1d = _pct_change(current.vah, prior_1d.vah) if prior_1d else None
@@ -751,6 +777,7 @@ class VolumeProfileService:
         *,
         symbols: Sequence[str],
         as_of: date,
+        mode: VolumeProfileMode = VolumeProfileMode.FULL,
         range_starts: Mapping[str, date | None] | None = None,
         range_confirmed_at: Mapping[str, date | None] | None = None,
         on_minute_partition: Callable[[int, int], None] | None = None,
@@ -773,6 +800,7 @@ class VolumeProfileService:
             if start is not None
             and (confirmed := range_confirmed_at.get(symbol)) is not None
             and confirmed <= as_of
+            and mode != VolumeProfileMode.SHORT_TERM
         }
         earliest_range = min(
             (value for value in range_starts.values() if value is not None),
@@ -807,9 +835,9 @@ class VolumeProfileService:
             dates = sorted(
                 {_row_date(row) for row in _records(daily) if _row_date(row) is not None and _row_date(row) <= as_of}
             )
-            # Current VP60 and its D-1/D-3 dynamic predecessors need at most
-            # the last 63 actual trading dates.
-            for value in dates[-63:]:
+            # D/D-1/D-3 require eight dates for VP5, 63 for legacy VP60.
+            preload_days = 8 if mode == VolumeProfileMode.SHORT_TERM else 63
+            for value in dates[-preload_days:]:
                 symbols_by_date[value].add(symbol)
             range_start = range_starts.get(symbol)
             if range_start is not None:
@@ -880,11 +908,18 @@ class VolumeProfileService:
         range_starts: Mapping[str, date | None] | None = None,
         range_confirmed_at: Mapping[str, date | None] | None = None,
     ) -> dict[str, dict[str, VolumeProfileResult]]:
-        """Compute LITE or FULL VP contexts from one preloaded candidate batch."""
+        """Compute short-term or legacy VP contexts from preloaded bars."""
         output: dict[str, dict[str, VolumeProfileResult]] = {}
         range_starts = range_starts or {}
         range_confirmed_at = range_confirmed_at or {}
         for symbol in symbols:
+            if mode == VolumeProfileMode.SHORT_TERM:
+                output[str(symbol)] = {
+                    "vp5": self.build_with_dynamic_context_from_context(
+                        context, str(symbol), VolumeProfileRequest(ProfileType.VP5, context.as_of, allow_daily_fallback=False)
+                    ),
+                }
+                continue
             vp20_request = VolumeProfileRequest(ProfileType.VP20, context.as_of)
             if mode == VolumeProfileMode.LITE:
                 output[str(symbol)] = {"vp20": self.build_from_context(context, str(symbol), vp20_request)}
@@ -910,6 +945,17 @@ class VolumeProfileService:
                 )
             output[str(symbol)] = row
         return output
+
+    def build_vp5(self, symbol: str, as_of: date) -> VolumeProfileResult:
+        return self.build(symbol, VolumeProfileRequest(ProfileType.VP5, as_of, allow_daily_fallback=False))
+
+    def build_window(self, symbol: str, as_of: date, days: int) -> VolumeProfileResult:
+        """Build a minute-only profile for the latest N stock trading dates."""
+        if not 1 <= days <= 60:
+            raise ValueError("days must be between 1 and 60")
+        return self.build(symbol, VolumeProfileRequest(
+            ProfileType.VP_CUSTOM, as_of, allow_daily_fallback=False, window_days=days,
+        ))
 
     def build_vp20(
         self,
@@ -947,6 +993,12 @@ class VolumeProfileService:
         if isinstance(request.as_of, datetime):
             return _unavailable(request, symbol, reason="intraday_service_not_supported")
         as_of = _as_date(request.as_of)
+        minute_only = request.profile_type in {ProfileType.VP5, ProfileType.VP_CUSTOM}
+        if minute_only:
+            if request.allocation_mode != AllocationMode.MINUTE_RANGE_OVERLAP:
+                reason = "vp5_requires_minute_data" if request.profile_type == ProfileType.VP5 else "minute_profile_requires_minute_data"
+                return _unavailable(request, symbol, reason=reason)
+            request = replace(request, allow_daily_fallback=False)
         if request.profile_type == ProfileType.WYCKOFF_RANGE and request.range_start is None:
             return _unavailable(request, symbol, reason="wyckoff_range_start_unavailable")
         if request.profile_type == ProfileType.WYCKOFF_RANGE and request.range_confirmed_at is None:
@@ -957,8 +1009,10 @@ class VolumeProfileService:
         daily = self.repo.get_daily(symbol, history_start, as_of, columns=["date", "open", "high", "low", "close", "volume", "amount"])
         daily_rows = [row for row in _records(daily) if _row_date(row) is not None and _row_date(row) <= as_of]
         daily_rows.sort(key=lambda row: _row_date(row) or date.min)
-        required_days = 20 if request.profile_type == ProfileType.VP20 else 60 if request.profile_type == ProfileType.VP60 else None
-        if request.profile_type in {ProfileType.VP20, ProfileType.VP60}:
+        required_days = request.window_days if request.profile_type == ProfileType.VP_CUSTOM else _FIXED_PROFILE_DAYS.get(request.profile_type)
+        if request.profile_type == ProfileType.VP_CUSTOM and (required_days is None or not 1 <= required_days <= 60):
+            raise ValueError("window_days must be between 1 and 60")
+        if required_days is not None:
             window_rows = daily_rows[-required_days:] if required_days else daily_rows
             if len(window_rows) < (required_days or 0):
                 return _unavailable(request, symbol, reason="insufficient_daily_trading_history", required_days=required_days, actual_days=len(window_rows))
@@ -967,14 +1021,22 @@ class VolumeProfileService:
             if not window_rows:
                 return _unavailable(request, symbol, reason="no_daily_bars_in_wyckoff_range")
         window_dates = [_row_date(row) for row in window_rows if _row_date(row) is not None]
+        if minute_only:
+            request = replace(request, range_start=window_dates[0])
+            if window_dates[-1] != as_of:
+                return _unavailable(request, symbol, reason="missing_as_of_daily_bar", required_days=required_days, actual_days=len(window_rows))
         atr_14 = self._atr_14(daily_rows)
         if request.allocation_mode == AllocationMode.DAILY_RANGE_OVERLAP:
             return self._daily_result(symbol, request, window_rows, required_days, atr_14, minute_quality=None)
 
         minute = self.repo.get_minute_by_dates([symbol], window_dates)
         minute_rows = _records(minute)
+        if minute_only:
+            minute_rows = [row for row in minute_rows if _row_date(row) in window_dates]
         sanitized_minute = self._sanitize_minute_bars(minute_rows)
-        minute_quality = self._minute_quality(sanitized_minute, window_rows)
+        minute_quality = self._minute_quality(
+            sanitized_minute, window_rows, require_full_sessions=minute_only,
+        )
         current_daily_price = _as_float(window_rows[-1].get("close")) if window_rows else None
         if request.allocation_mode == AllocationMode.CLOSE_ONLY:
             if minute_quality.quality in {ProfileQuality.FULL, ProfileQuality.PARTIAL}:
@@ -1073,7 +1135,7 @@ class VolumeProfileService:
             )
         if request.allow_daily_fallback:
             return self._daily_result(symbol, request, window_rows, required_days, atr_14, minute_quality=minute_quality)
-        return _unavailable(
+        unavailable = _unavailable(
             request,
             symbol,
             reason="minute_coverage_insufficient",
@@ -1085,6 +1147,14 @@ class VolumeProfileService:
             quality=ProfileQuality.INSUFFICIENT,
             quality_reasons=minute_quality.reasons,
         )
+        if minute_only:
+            observed_dates = sorted({_row_date(row) for row in sanitized_minute.rows if _row_date(row) is not None})
+            return replace(
+                unavailable,
+                data_start=observed_dates[0] if observed_dates else None,
+                data_end=observed_dates[-1] if observed_dates else None,
+            )
+        return unavailable
 
     def build_with_dynamic_context(self, symbol: str, request: VolumeProfileRequest) -> VolumeProfileResult:
         current = self.build(symbol, request)
@@ -1184,7 +1254,12 @@ class VolumeProfileService:
         )
 
     @staticmethod
-    def _minute_quality(sanitized: SanitizedMinuteBars, daily_rows: Sequence[Mapping[str, Any]]) -> MinuteQuality:
+    def _minute_quality(
+        sanitized: SanitizedMinuteBars,
+        daily_rows: Sequence[Mapping[str, Any]],
+        *,
+        require_full_sessions: bool = False,
+    ) -> MinuteQuality:
         active_days = {_row_date(row) for row in daily_rows if (_as_float(row.get("volume")) or 0.0) > 0 and _row_date(row) is not None}
         by_day: dict[date, list[Mapping[str, Any]]] = defaultdict(list)
         for row in sanitized.rows:
@@ -1193,6 +1268,8 @@ class VolumeProfileService:
                 by_day[day].append(row)
         reasons = list(sanitized.reasons)
         for day, rows in by_day.items():
+            if require_full_sessions and day in active_days and len(rows) < 240 * 0.98:
+                reasons.append(f"partial_session:{day.isoformat()}")
             timestamps = [_as_datetime(row.get("datetime")) for row in rows]
             valid_timestamps = [stamp for stamp in timestamps if stamp is not None]
             if valid_timestamps != sorted(valid_timestamps):

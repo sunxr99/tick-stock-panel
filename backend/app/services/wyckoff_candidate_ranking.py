@@ -111,6 +111,7 @@ def _context_values(result: object, fields: tuple[str, ...]) -> dict[str, object
         value = getattr(result, field, None)
         values[field] = list(value) if isinstance(value, tuple) else value
     data_quality = getattr(result, "data_quality", {})
+    values["data_quality"] = dict(data_quality) if isinstance(data_quality, dict) else {}
     values["state_missing_components"] = (
         list(data_quality.get("state_missing_components") or [])
         if isinstance(data_quality, dict) else []
@@ -414,7 +415,11 @@ def rank_wyckoff_candidates(
             "sw3_sector_context": _context_values(sw3_sector, _SECTOR_CONTEXT_FIELDS) if sw3_sector is not None else None,
             "sw2_rs_context": _context_values(sw2_rs_result, _RS_CONTEXT_FIELDS) if sw2_rs_result is not None else None,
             "sw3_rs_context": _context_values(sw3_rs_result, _RS_CONTEXT_FIELDS) if sw3_rs_result is not None else None,
-            "ranking_status": "complete" if dynamic_complete and opportunity_basis in {"sw2_sw3", "tdx_flat_best_context"} else "partial",
+            "ranking_status": "complete" if dynamic_complete
+            and opportunity_basis in {"sw2_sw3", "tdx_flat_best_context"}
+            and all(getattr(context, "data_quality", {}).get("status") != "partial"
+                    for context in (sector, rs, sw2_sector, sw3_sector, sw2_rs_result, sw3_rs_result)
+                    if context is not None) else "partial",
             "ranking_unavailable_reason": None if opportunity_score_v2 is not None else "sector_or_relative_strength_incomplete",
         })
     if _membership_kind == "tdx_industry":

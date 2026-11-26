@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 
 VP_RESEARCH_COVERAGE_LIMIT = 150
+VP_CONTEXT_VERSION = "vp5_position_v1"
 RISK_ORDER = {"EXTREME": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
 EXTENSION_RISK = {"VP_NORMAL": 0, "VP_ELEVATED": 1, "VP_EXTENDED": 2, "VP_EXTREME": 3}
 _DOWNSIDE_POSITION_RISK = 2  # HIGH: price has broken below the value area.
@@ -45,6 +46,9 @@ def order_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
     )
     for index, row in enumerate(ranked, start=1):
         row["research_candidate_rank"] = index
+    # Short-term position observations have no validated VP risk ordering.
+    if any(row.get("vp_profile") == "VP5" for row in ranked):
+        return ranked
     return sorted(
         ranked,
         key=lambda row: (

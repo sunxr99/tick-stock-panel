@@ -42,6 +42,10 @@ export function HistoryRow({ job, onClick }: { job: any; onClick: () => void }) 
           if (r.daily_days != null) parts.push(`日K ${r.daily_days}日`)
           if (r.enriched_days != null) parts.push(`enriched ${r.enriched_days}行`)
           if (r.minute_rows != null) parts.push(`分钟K ${r.minute_rows}行`)
+          if (r.tdx_latest_trade_date) {
+            parts.push(`TDX ${String(r.tdx_latest_trade_date).slice(0, 10)}`)
+          }
+          if (r.tdx_member_rows != null) parts.push(`成员 ${r.tdx_member_rows} 条`)
           if (r.earliest_after && r.earliest_before) {
             const a = String(r.earliest_after).slice(0, 10)
             const b = String(r.earliest_before).slice(0, 10)

@@ -82,7 +82,7 @@ def _load_concept_map_df(
         if target is None:
             return pl.DataFrame(schema={"_sym_up": pl.Utf8, kind: pl.Utf8}), 0
         map_df = load_industry_member_map(repo.store.data_dir, as_of=target)
-        _map_source[kind] = "tushare_tdx_member_daily_snapshot"
+        _map_source[kind] = "tdx_member_daily_snapshot"
         return map_df, map_df.get_column(kind).n_unique() if kind in map_df.columns else 0
 
     # Industry calculations use the dedicated SW interval store for both
@@ -176,11 +176,12 @@ _SECTOR_DISPLAY_NAME = "_sector_display_name"
 
 
 def membership_source_for_kind(kind: str) -> str:
-    """Return the configured membership provenance for a sector dimension."""
+    """Return the stable dataset label for a sector dimension."""
+    if kind == "tdx_industry":
+        return "tdx_member_daily_snapshot"
     return _map_source.get(
         kind,
-        "tushare_tdx_member_daily_snapshot" if kind == "tdx_industry"
-        else "tushare_sw_index_member_all" if kind == "industry" else "current_ext_snapshot",
+        "tushare_sw_index_member_all" if kind == "industry" else "current_ext_snapshot",
     )
 
 
@@ -451,6 +452,35 @@ def _consecutive_up_days(daily_values: dict[date, float], dates: list[date], ind
             break
         count += 1
     return count
+
+
+def _member_history_coverage(
+    counts: dict[date, int], dates: list[date], member_count: int, windows: tuple[int, ...]
+) -> dict[str, object]:
+    """Disclose fixed-basket coverage; absence is not proof of a data outage.
+
+    Listing/suspension facts are not available at this boundary. Never infer
+    their cause or fill a missing return with zero. Scoring remains unchanged.
+    """
+    def summarize(selected: list[date], required: int) -> dict[str, object]:
+        ratios = [min(counts.get(day, 0), member_count) / member_count
+                  if member_count else 0.0 for day in selected]
+        incomplete = [day.isoformat() for day in selected if counts.get(day, 0) != member_count]
+        return {
+            "status": "complete" if len(selected) == required and not incomplete and member_count else "partial",
+            "required_days": required,
+            "checked_days": len(selected),
+            "incomplete_dates": incomplete,
+            "min_coverage_ratio": min(ratios) if ratios else 0.0,
+            "missing_member_sessions": sum(max(0, member_count - counts.get(day, 0)) for day in selected),
+        }
+
+    return {
+        **summarize(dates, max(len(dates), max(windows))),
+        "basis": "fixed_as_of_members_valid_daily_returns",
+        "note": "覆盖不足可能源于未上市、停牌或行情缺失; 未自动认定为漏拉, 未填零",
+        "windows": {f"{window}d": summarize(dates[-window:], window) for window in windows},
+    }
 
 
 def build_sector_strength(
@@ -751,6 +781,10 @@ def build_sector_strength(
         member_count = member_counts.get(sector, 0)
         valid_member_count = int(latest["valid_member_count"])
         coverage_ratio = valid_member_count / member_count if member_count else 0.0
+        history_coverage = _member_history_coverage(
+            {day: int(row["valid_member_count"]) for day, row in sector_daily[sector].items()},
+            dates, member_count, _STRENGTH_WINDOWS,
+        )
         missing_windows = [
             f"{window}d" for window in _STRENGTH_WINDOWS
             if returns.get(window) is None or benchmark_returns[target][window] is None
@@ -812,9 +846,11 @@ def build_sector_strength(
             "status": (
                 "complete"
                 if not missing_windows and not missing_score_components and coverage_ratio == 1.0
+                and history_coverage["status"] == "complete"
                 else "partial"
             ),
             "rank_basis": "sector_strength_score",
+            "member_history_coverage": history_coverage,
             "missing_return_windows": missing_windows,
             "missing_score_components": missing_score_components,
             "benchmark_id": _BENCHMARK_ID,
@@ -823,7 +859,7 @@ def build_sector_strength(
             "persistence_basis": "relative_momentum_score percentile >= 75",
             "membership_source": membership_source_for_kind(kind),
             "membership_note": membership_note_for_kind(kind),
-            "state_status": "complete" if not state_missing_components else "partial",
+            "state_status": "complete" if not state_missing_components and history_coverage["status"] == "complete" else "partial",
             "state_missing_components": state_missing_components,
         }
         results.append(SectorStrengthResult(

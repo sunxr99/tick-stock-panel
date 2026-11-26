@@ -2,6 +2,10 @@
 
 日期：2026-09-12
 
+> 2026-11-23 更新：Wyckoff 默认入口改为 `VP_SHORT_TERM`（VP5，D/D-1/D-3 每股最多八个
+> 日线交易日的分钟分区）。本报告的 VP_LITE/VP_FULL 与性能数据保留用于旧接口对照，
+> 不能当作 VP5 的实测性能。新口径见 [分钟实现文档](volume-profile-v1-minute-implementation.md)。
+
 ## 结论
 
 本次只改变分钟数据读取、运行级内存复用与批量编排；没有改变 `MINUTE_RANGE_OVERLAP`、100 个价格桶、POC、70% Value Area、HVN/LVN、VP20/VP60/RangeVP、动态状态或任何正式排序规则。

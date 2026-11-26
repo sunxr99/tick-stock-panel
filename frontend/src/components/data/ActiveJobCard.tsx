@@ -14,6 +14,8 @@ export const STAGE_LABELS: Record<string, string> = {
   compute_enriched: '计算技术指标',
   compute_market_risk: '计算大盘风险',
   sync_minute: '同步分钟 K',
+  sync_tushare_minute: 'Tushare 中转分钟 K',
+  sync_tdx: '拉取 TDX 板块快照',
   sync_czsc_minute: '同步 CZSC 原生分钟 K',
   extend_history: '扩展日K历史',
   extend_minute: '扩展分钟K历史',
@@ -117,6 +119,27 @@ export function ActiveJobCard({ job }: { job: PipelineJob }) {
         const skipped = new Set(job.result.skipped_stages ?? [])
         const cell = (stage: string | null, v: string) =>
           stage && skipped.has(stage) ? '跳过' : v
+        if (job.result.minute_provider === 'tushare_proxy') {
+          return (
+            <div className="mt-3 grid grid-cols-2 md:grid-cols-3 gap-3 text-xs">
+              <Pill label="完整日期跳过" value={`${job.result.minute_skipped_dates?.length ?? 0} 天`} />
+              <Pill label="拉取完成" value={`${job.result.minute_completed_dates?.length ?? 0} 天`} />
+              <Pill label="写入分钟" value={`${job.result.minute_rows ?? 0} 行`} />
+              {!!job.result.minute_source_difference_count && (
+                <Pill label="两源差异（以 Tushare 校验）" value={`${job.result.minute_source_difference_count} 股日`} />
+              )}
+            </div>
+          )
+        }
+        if (job.result.tdx_latest_trade_date) {
+          return (
+            <div className="mt-3 grid grid-cols-2 md:grid-cols-3 gap-3 text-xs">
+              <Pill label="最新快照" value={job.result.tdx_latest_trade_date} />
+              <Pill label="成员关系" value={`${job.result.tdx_member_rows ?? 0} 条`} />
+              <Pill label="板块行情" value={`${job.result.tdx_board_rows ?? 0} 条`} />
+            </div>
+          )
+        }
         return (
           <div className="mt-3 grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
             <Pill label="标的池" value={job.result.universe_size ?? '—'} />

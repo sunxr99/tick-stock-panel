@@ -65,3 +65,11 @@ def test_industry_concentration_is_diagnostic_only_and_counts_missing_levels() -
     }
     assert summary["sw3"]["industry_count"] == 2
     assert summary["sw3"]["missing"] == 1
+
+
+def test_vp5_positions_and_legacy_risk_cannot_reorder_short_term_rows() -> None:
+    rows = [
+        {"symbol": "A.SZ", "research_candidate_score": 90, "vp_profile": "VP5", "vp5_quality": "NOT_COVERED"},
+        {"symbol": "B.SZ", "research_candidate_score": 80, "vp_profile": "VP5", "vp_risk_bucket": "EXTREME"},
+    ]
+    assert [row["symbol"] for row in order_rows(rows)] == ["A.SZ", "B.SZ"]

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+from types import SimpleNamespace
 
 import polars as pl
 import pytest
+from fastapi import HTTPException
 
+from app.api.kline import get_volume_profile
 from app.services.volume_profile import (
     AcceptanceState,
     AllocationMode,
@@ -439,3 +442,148 @@ def test_vp_lite_and_full_reuse_preloaded_context_without_changing_profiles() ->
     assert set(lite["000001.SZ"]) == {"vp20"}
     assert {"vp20", "vp60", "wyckoff_range"}.issubset(full["000001.SZ"])
     assert lite["000001.SZ"]["vp20"].poc == pytest.approx(full["000001.SZ"]["vp20"].poc)
+
+
+def test_vp5_uses_five_trading_dates_and_conserves_minute_volume() -> None:
+    daily = [row for row in _daily_rows(40) if row["date"].weekday() < 5]
+    minute = _minute_rows(daily)
+    service = VolumeProfileService(_Repo(daily, minute))
+    result = service.build_vp5("000001.SZ", daily[-1]["date"])
+    expected_rows = _minute_rows(daily[-5:])
+    expected = VolumeProfileEngine().build_profile(
+        expected_rows, VolumeProfileRequest(ProfileType.VP5, daily[-1]["date"]),
+        symbol="000001.SZ", data_granularity=DataGranularity.MINUTE_1M,
+        required_trading_days=5, actual_trading_days=5,
+    )
+    assert result.required_trading_days == result.actual_trading_days == 5
+    assert result.requested_start == result.data_start == daily[-5]["date"]
+    assert result.data_end == daily[-1]["date"]
+    assert result.quality == ProfileQuality.FULL
+    assert result.actual_minute_bars == result.expected_minute_bars == 1200
+    assert result.bins == expected.bins
+    assert sum(item.volume for item in result.bins) == pytest.approx(5000)
+    assert result.extension_context == ExtensionState.UNAVAILABLE
+    assert result.acceptance_context == AcceptanceState.UNAVAILABLE
+
+
+def test_custom_vp_window_uses_requested_trading_days_without_daily_fallback() -> None:
+    daily = [row for row in _daily_rows(20) if row["date"].weekday() < 5]
+    minute = _minute_rows(daily)
+    service = VolumeProfileService(_Repo(daily, minute))
+    as_of = daily[-1]["date"]
+
+    vp5 = service.build_window("000001.SZ", as_of, 5)
+    vp10 = service.build_window("000001.SZ", as_of, 10)
+    assert vp5.bins == service.build_vp5("000001.SZ", as_of).bins
+    assert vp10.quality == ProfileQuality.FULL
+    assert vp10.required_trading_days == vp10.actual_trading_days == 10
+    assert vp10.requested_start == daily[-10]["date"]
+    assert vp10.actual_minute_bars == 2400
+    assert sum(item.volume for item in vp10.bins) == pytest.approx(10_000)
+    assert vp10.extension_context == ExtensionState.UNAVAILABLE
+    assert vp10.acceptance_context == AcceptanceState.UNAVAILABLE
+
+    missing = VolumeProfileService(_Repo(daily, _minute_rows(daily[-5:]))).build_window("000001.SZ", as_of, 10)
+    assert missing.quality == ProfileQuality.INSUFFICIENT
+    assert missing.poc is None and not missing.fallback_used
+    assert missing.minute_coverage_ratio == pytest.approx(0.5)
+    with pytest.raises(ValueError):
+        service.build_window("000001.SZ", as_of, 61)
+
+
+def test_chart_vp_api_exposes_only_usable_minute_levels() -> None:
+    daily = _daily_rows(15)
+    as_of = daily[-1]["date"]
+
+    class Repo(_Repo):
+        def resolve_asset_type(self, symbol: str) -> str:
+            return "etf" if symbol == "510300.SH" else "stock"
+
+    repo = Repo(daily, _minute_rows(daily[-5:]))
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)))
+    ready = get_volume_profile(request, "000001.SZ", as_of, 5)
+    assert ready["quality"] == ProfileQuality.FULL
+    assert ready["poc"] is not None
+    assert ready["days"] == 5
+
+    missing = get_volume_profile(request, "000001.SZ", as_of, 10)
+    assert missing["quality"] == ProfileQuality.INSUFFICIENT
+    assert missing["poc"] is missing["vah"] is missing["val"] is None
+
+    with pytest.raises(HTTPException) as exc:
+        get_volume_profile(request, "510300.SH", as_of, 5)
+    assert exc.value.status_code == 422
+
+
+def test_vp5_never_substitutes_daily_data_and_requires_target_session() -> None:
+    daily = _daily_rows(20)
+    as_of = daily[-1]["date"]
+    service = VolumeProfileService(_Repo(daily, _minute_rows(daily[-1:])))
+    result = service.build("000001.SZ", VolumeProfileRequest(ProfileType.VP5, as_of))
+    assert result.quality == ProfileQuality.INSUFFICIENT
+    assert result.data_granularity == DataGranularity.NONE
+    assert result.minute_coverage_ratio == pytest.approx(0.2)
+    assert not result.fallback_used and result.poc is None
+    assert result.requested_start == daily[-5]["date"]
+    assert result.data_start == result.data_end == as_of
+    explicit_daily = service.build(
+        "000001.SZ", VolumeProfileRequest(ProfileType.VP5, as_of, allocation_mode=AllocationMode.DAILY_RANGE_OVERLAP),
+    )
+    assert explicit_daily.unavailable_reason == "vp5_requires_minute_data"
+    stale = service.build_vp5("000001.SZ", as_of + timedelta(days=1))
+    assert stale.unavailable_reason == "missing_as_of_daily_bar"
+    short = VolumeProfileService(_Repo(daily[-4:], [])).build_vp5("000001.SZ", as_of)
+    assert short.unavailable_reason == "insufficient_daily_trading_history"
+
+
+def test_vp5_partial_minutes_are_labelled_and_not_used_for_migration() -> None:
+    daily = _daily_rows(20)
+    minute = _minute_rows(daily)
+    # The missing bars only affect D-1's five-day profile, not D's.
+    missing_day = daily[-6]["date"]
+    minute = [row for row in minute if row["date"] != missing_day or row["datetime"].hour < 14]
+    service = VolumeProfileService(_Repo(daily, minute))
+    result = service.build_with_dynamic_context(
+        "000001.SZ", VolumeProfileRequest(ProfileType.VP5, daily[-1]["date"]),
+    )
+    assert result.quality == ProfileQuality.FULL
+    assert result.poc_change_1d_pct is None
+    assert result.poc_state == "POC_UNAVAILABLE"
+    assert result.acceptance_context == AcceptanceState.UNAVAILABLE
+    partial = service.build_vp5("000001.SZ", daily[-2]["date"])
+    assert partial.quality == ProfileQuality.PARTIAL
+    assert partial.data_granularity == DataGranularity.MINUTE_1M
+    assert not partial.fallback_used
+
+
+def test_short_term_batch_reads_eight_dates_and_matches_single_profile() -> None:
+    daily = _daily_rows(70)
+    as_of = daily[-2]["date"]
+    service = VolumeProfileService(_BatchRepo(daily, _minute_rows(daily)))
+    request = VolumeProfileRequest(ProfileType.VP5, as_of)
+    context = service.prepare_batch_context(
+        symbols=["000001.SZ"], as_of=as_of, mode=VolumeProfileMode.SHORT_TERM,
+        range_starts={"000001.SZ": daily[0]["date"]},
+        range_confirmed_at={"000001.SZ": as_of},
+    )
+    assert context.requested_minute_dates == tuple(row["date"] for row in daily[-9:-1])
+    assert context.minute_partition_reads == 8
+    batched = service.build_batch(context, symbols=["000001.SZ"], mode=VolumeProfileMode.SHORT_TERM)
+    assert set(batched["000001.SZ"]) == {"vp5"}
+    result = batched["000001.SZ"]["vp5"]
+    single = service.build_with_dynamic_context("000001.SZ", request)
+    assert result == single
+    assert result.poc_change_1d_pct is not None
+    assert result.poc_change_3d_pct is not None
+    assert result.extension_context == ExtensionState.UNAVAILABLE
+
+
+def test_vp5_does_not_hide_one_incomplete_session_in_total_coverage() -> None:
+    daily = _daily_rows(20)
+    minute = _minute_rows(daily)
+    last_day = daily[-1]["date"]
+    minute = [row for row in minute if row["date"] != last_day or row["datetime"].minute < 58]
+    result = VolumeProfileService(_Repo(daily, minute)).build_vp5("000001.SZ", last_day)
+    assert result.minute_coverage_ratio > 0.98
+    assert result.quality == ProfileQuality.PARTIAL
+    assert any(reason.startswith("partial_session:") for reason in result.quality_reasons)

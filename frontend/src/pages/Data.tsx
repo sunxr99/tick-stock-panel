@@ -60,6 +60,8 @@ import { EditExtDialog } from '@/components/ext-data/EditExtDialog'
 export function Data() {
   const qc = useQueryClient()
   const [activeJobId, setActiveJobId] = useState<string | null>(null)
+  const [showTdxSourceModal, setShowTdxSourceModal] = useState(false)
+  const [tdxSource, setTdxSource] = useState<'pytdx' | 'tushare'>('pytdx')
   const startTime = useRef<number | null>(null)
   const topRef = useRef<HTMLDivElement>(null)
 
@@ -101,6 +103,23 @@ export function Data() {
 
   const startSync = useMutation({
     mutationFn: api.pipelineRun,
+    onSuccess: ({ job_id }) => {
+      setActiveJobId(job_id)
+      startTime.current = Date.now()
+    },
+  })
+
+  const startTdxSync = useMutation({
+    mutationFn: api.pipelineTdxRefresh,
+    onSuccess: ({ job_id }) => {
+      setActiveJobId(job_id)
+      startTime.current = Date.now()
+      setShowTdxSourceModal(false)
+    },
+  })
+
+  const startTdxFullSync = useMutation({
+    mutationFn: api.pipelineTdxFullRefresh,
     onSuccess: ({ job_id }) => {
       setActiveJobId(job_id)
       startTime.current = Date.now()
@@ -315,6 +334,7 @@ export function Data() {
   const s = status.data
   const isLoading = status.isLoading
   const isRunning = job.data?.status === 'running' || job.data?.status === 'pending'
+  const isTushareMinuteJob = job.data?.log.some(line => line.stage === 'sync_tushare_minute') ?? false
   const isStarting = startSync.isPending
   const hasData = !!(s?.instruments?.rows || s?.daily?.rows)
   // none 档(无 key / 无效 key) → 禁用立即同步 (同步依赖付费档的批量端点)
@@ -357,6 +377,9 @@ export function Data() {
     rebuild_enriched: 'enriched',
     sync_index: 'index_daily',
     sync_minute: 'minute',
+    sync_tushare_minute: 'minute',
+    sync_tdx: 'tdx',
+    sync_tdx_full: 'tdx',
     extend_minute: 'minute',
     compute_regime: 'regime',
     // regime 软失败时入 skipped_stages 的是 'regime'(非 stage 名), 也映射到该卡片
@@ -539,7 +562,8 @@ export function Data() {
             customProvider={routeProviderDisplay(matrix.data, 'minute')}
             auto={minuteAuto}
             onShowFields={() => setSchemaTable('minute')}
-            onSettings={hasData ? () => setOpenSettings(v => v === 'minute' ? null : 'minute') : undefined}
+            onSettings={() => setOpenSettings(v => v === 'minute' ? null : 'minute')}
+            settingsLabel="同步设置"
             settingsOpen={openSettings === 'minute'}
           />
         )
@@ -579,6 +603,52 @@ export function Data() {
             settingsOpen={openSettings === 'regime'}
           />
         )
+      case 'tdx': {
+        const tdx = s?.tdx
+        const tdxRunning = isRunning && ['sync_tdx', 'sync_tdx_full', 'discover_tdx_full'].includes(job.data?.stage ?? '')
+        return (
+          <StatCard
+            title="TDX 板块"
+            hint={tdx?.snapshot_scope === 'fine_industry'
+              ? '细分行业已发布 · 概念、风格及地区未发布'
+              : '通达信 88 板块 · 日度成员快照'}
+            stats={tdx}
+            loading={isLoading}
+            tierKey="tdx"
+            auto={false}
+            subLabel={tdx
+              ? `881 行业 · ${tdx.resonance_industry_board_count.toLocaleString()} 个 · ${tdx.symbols_covered.toLocaleString()} 只标的`
+              : '等待拉取完整板块成员快照'}
+            action={{
+              label: tdxRunning || startTdxSync.isPending
+                ? '拉取中…'
+                : isRunning
+                  ? '已有数据任务进行中'
+                  : '拉取最近完整快照',
+              onClick: () => {
+                setTdxSource('pytdx')
+                setShowTdxSourceModal(true)
+              },
+              disabled: isRunning,
+              loading: tdxRunning || startTdxSync.isPending,
+            }}
+            secondaryAction={{
+              label: tdxRunning || startTdxFullSync.isPending
+                ? '拉取中…'
+                : isRunning
+                  ? '已有数据任务进行中'
+                  : '全量历史拉取（可续）',
+              onClick: () => {
+                if (window.confirm('全量拉取会持续数小时。任务中断后可再次点击继续，是否开始？')) {
+                  startTdxFullSync.mutate()
+                }
+              },
+              disabled: isRunning,
+              loading: tdxRunning || startTdxFullSync.isPending,
+            }}
+          />
+        )
+      }
       default:
         return null
     }
@@ -885,6 +955,7 @@ export function Data() {
                 { label: 'Enriched', files: s?.storage.enriched_files,    size: s?.storage.enriched_size_mb },
                 { label: '分钟 K',   files: s?.storage.minute_files,      size: s?.storage.minute_size_mb },
                 { label: '财务数据', files: s?.storage.financials_files,   size: s?.storage.financials_size_mb },
+                { label: 'TDX 板块', files: s?.storage.tdx_files,          size: s?.storage.tdx_size_mb },
               ].map((item) => (
                 <div key={item.label} className="flex items-center justify-between text-[11px]">
                   <span className="text-muted">{item.label}</span>
@@ -974,6 +1045,58 @@ export function Data() {
         table={schemaTable}
         onClose={() => setSchemaTable(null)}
       />
+
+      <AnimatePresence>
+        {showTdxSourceModal && (
+          <SettingsModal title="拉取最近完整快照" onClose={() => setShowTdxSourceModal(false)}>
+            <div className="space-y-3">
+              <p className="text-xs text-secondary">选择 TDX 板块数据来源。直连模式采集当日 881 行业行情和当前成分；Tushare 中转会拉取最近完整的多日快照。</p>
+              <label className="flex cursor-pointer items-start gap-3 rounded-btn border border-border p-3 hover:bg-elevated/60">
+                <input
+                  type="radio"
+                  name="tdx-source"
+                  value="pytdx"
+                  checked={tdxSource === 'pytdx'}
+                  onChange={() => setTdxSource('pytdx')}
+                  className="mt-0.5 accent-[var(--color-accent)]"
+                />
+                <span>
+                  <span className="block text-sm font-medium text-foreground">直连 TDX（默认）</span>
+                  <span className="mt-0.5 block text-xs text-secondary">直接连接通达信，发布当日可校验的 881 行业快照。</span>
+                </span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-3 rounded-btn border border-border p-3 hover:bg-elevated/60">
+                <input
+                  type="radio"
+                  name="tdx-source"
+                  value="tushare"
+                  checked={tdxSource === 'tushare'}
+                  onChange={() => setTdxSource('tushare')}
+                  className="mt-0.5 accent-[var(--color-accent)]"
+                />
+                <span>
+                  <span className="block text-sm font-medium text-foreground">通过 Tushare 中转</span>
+                  <span className="mt-0.5 block text-xs text-secondary">使用已配置的 Tushare Token，拉取最近多日完整板块快照。</span>
+                </span>
+              </label>
+              {startTdxSync.isError && (
+                <p className="text-xs text-danger">启动失败：{String((startTdxSync.error as Error).message)}</p>
+              )}
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  onClick={() => setShowTdxSourceModal(false)}
+                  className="rounded-btn border border-border px-3 py-1.5 text-xs text-secondary hover:bg-elevated"
+                >取消</button>
+                <button
+                  onClick={() => startTdxSync.mutate(tdxSource)}
+                  disabled={startTdxSync.isPending || isRunning}
+                  className="rounded-btn bg-accent px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+                >{startTdxSync.isPending ? '启动中…' : '开始拉取'}</button>
+              </div>
+            </div>
+          </SettingsModal>
+        )}
+      </AnimatePresence>
 
       {showEndpointTest && (
         <EndpointTestDialog
@@ -1171,7 +1294,7 @@ export function Data() {
       <AnimatePresence>
         {openSettings === 'minute' && (
           <SettingsModal title="分钟 K · 同步设置" onClose={() => setOpenSettings(null)}>
-            <MinuteSyncConfig hasCap={hasMinuteCap} onJobStart={(jobId) => { setActiveJobId(jobId); setOpenSettings(null) }} />
+            <MinuteSyncConfig hasCap={hasMinuteCap} busy={isRunning} onJobStart={(jobId) => { setActiveJobId(jobId); setOpenSettings(null) }} />
           </SettingsModal>
         )}
       </AnimatePresence>
@@ -1205,7 +1328,9 @@ export function Data() {
                     当前任务将在<span className="text-foreground font-medium">正在拉取的分块完成后</span>中断（协作式停止，不会损坏已写入的数据）。
                   </p>
                   <p className="mt-2 text-[11px] text-danger/90 leading-relaxed">
-                    停止后再次拉取需要重新走完整管道（拉取 → 指标计算 → 监控规则），无法从停止处续跑。
+                    {isTushareMinuteJob
+                      ? '已写入且完整的分钟数据会保留。下次选择相同日期范围“补齐”，会跳过完整日期和股票，继续补齐缺失部分。'
+                      : '停止后再次拉取需要重新走完整管道（拉取 → 指标计算 → 监控规则），无法从停止处续跑。'}
                   </p>
                   <div className="mt-2 flex items-start gap-1.5 text-[11px] text-muted">
                     <Info className="h-3.5 w-3.5 shrink-0 mt-px text-muted" />

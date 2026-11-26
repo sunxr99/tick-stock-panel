@@ -48,6 +48,8 @@ interface Props {
   intradayDays?: number
   /** 日K/分时并排时日K图占宽 (默认 1:1; 弹窗内图表信息栏较宽需更多空间时传 flex-[1.4] 之类) */
   dailyKlineFlex?: string
+  resizableSplit?: boolean
+  showVolumeProfileControls?: boolean
 }
 
 export { getDefaultRange }
@@ -75,10 +77,20 @@ export function StockPanel({
   prefetchSymbols,
   intradayDays = DEFAULT_INTRADAY_DAYS,
   dailyKlineFlex = 'flex-1',
+  resizableSplit = false,
+  showVolumeProfileControls = false,
 }: Props) {
   const [linkedPrice, setLinkedPrice] = useState<number | null>(null)
   const [selectedDate, setSelectedDate] = useState<string | null>(null)
+  const [volumeProfileDays, setVolumeProfileDays] = useState(5)
   const [intradayDismissed, setIntradayDismissed] = useState(false)
+  const [dailyWidthPercent, setDailyWidthPercent] = useState(58)
+  const splitRef = useRef<HTMLDivElement>(null)
+  const dragSplit = (clientX: number) => {
+    const bounds = splitRef.current?.getBoundingClientRect()
+    if (!bounds) return
+    setDailyWidthPercent(Math.max(25, Math.min(75, ((clientX - bounds.left) / bounds.width) * 100)))
+  }
   // 信息条指标配置提升到此层：同时供 StockInfoBar 渲染与 StockDailyKChart 请求 ext 数据
   const [fields, setFields] = useState<ColumnConfig[]>(loadInfoFields)
   const extColumns = useMemo(() => buildInfoExtColumnsParam(fields), [fields])
@@ -206,6 +218,7 @@ export function StockPanel({
     : rows.length >= 2
       ? rows[rows.length - 2].close
       : undefined
+  const showSideChart = showIntraday && !!selectedDate && !intradayDismissed
   if (!symbol) return null
 
   // 财务指标最新一期（metrics 按 period_end 排序，取首项）
@@ -229,11 +242,15 @@ export function StockPanel({
       />
 
       {infoBarOnly ? null : (
-      <div className="flex gap-3 items-start">
+      <div ref={splitRef} className={resizableSplit ? 'flex flex-col gap-2 sm:flex-row sm:items-start' : 'flex gap-2 items-start'}>
+        <div
+          className={resizableSplit && showSideChart ? 'min-w-0 shrink-0 max-sm:!w-full' : `${dailyKlineFlex} min-w-0`}
+          style={resizableSplit && showSideChart ? { width: `${dailyWidthPercent}%` } : undefined}
+        >
         <StockDailyKChart
           symbol={symbol}
           height={height}
-          className={`${dailyKlineFlex} min-w-0`}
+          className="w-full"
           dateRange={dateRange}
           markers={[...(markers ?? []), ...wyckoffOverlay.markers]}
           ranges={ranges}
@@ -246,10 +263,26 @@ export function StockPanel({
           visibleBars={showIntraday ? 40 : 60}
           extColumns={extColumns}
           refetchIntervalMs={refetchIntervalMs}
+          showVolumeProfileControls={showVolumeProfileControls}
+          selectedVpDate={selectedDate}
+          volumeProfileDays={volumeProfileDays}
+          onVolumeProfileDaysChange={days => setVolumeProfileDays(days ?? 5)}
         />
+        </div>
 
-        {showIntraday && selectedDate && !intradayDismissed && (
-          <div className="relative flex-1 min-w-0 border-l border-border pl-3">
+        {showSideChart && resizableSplit && (
+          <div role="separator" aria-label="拖动调整日K与分时宽度" aria-orientation="vertical" tabIndex={0}
+            aria-valuemin={25} aria-valuemax={75} aria-valuenow={Math.round(dailyWidthPercent)}
+            className="hidden w-2 shrink-0 cursor-col-resize rounded bg-border/50 hover:bg-accent/50 touch-none sm:block"
+            onPointerDown={event => { event.currentTarget.setPointerCapture(event.pointerId); dragSplit(event.clientX) }}
+            onPointerMove={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) dragSplit(event.clientX) }}
+            onPointerUp={event => event.currentTarget.releasePointerCapture(event.pointerId)}
+            onKeyDown={event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); event.stopPropagation(); setDailyWidthPercent(value => Math.max(25, Math.min(75, value + (event.key === 'ArrowRight' ? 2 : -2)))) } }}
+            style={{ height }}
+          />
+        )}
+        {showSideChart && (
+          <div className={resizableSplit ? 'relative w-full min-w-0 sm:flex-1 sm:border-l sm:border-border sm:pl-3' : 'relative flex-1 min-w-0 border-l border-border pl-3'}>
             <button
               onClick={() => setIntradayDismissed(true)}
               className="absolute -left-1.5 -top-1.5 z-10 flex h-5 w-5 items-center justify-center rounded-full border border-border bg-surface text-muted shadow-sm transition-colors hover:text-foreground hover:bg-elevated"
@@ -261,6 +294,7 @@ export function StockPanel({
             <StockIntradayChart
               symbol={symbol}
               date={selectedDate}
+              dailyBar={selectedIdx >= 0 ? rows[selectedIdx] : undefined}
               height={height}
               prevClose={prevClose}
               onPriceHover={setLinkedPrice}
@@ -268,6 +302,8 @@ export function StockPanel({
               currentPrice={rows[rows.length - 1]?.close}
               priceLines={priceLines}
               refetchIntervalMs={refetchIntervalMs}
+              volumeProfileDays={volumeProfileDays}
+              showVpDetails={showVolumeProfileControls}
             />
           </div>
         )}

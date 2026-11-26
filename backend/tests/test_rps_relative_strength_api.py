@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from types import SimpleNamespace
 
@@ -16,6 +16,7 @@ from app.api import rps
 class _SectorRow:
     as_of: date
     sector_id: str
+    data_quality: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -34,15 +35,20 @@ def test_sector_strength_read_only_export_serializes_dates(monkeypatch) -> None:
     monkeypatch.setattr(
         rps.rps_rotation,
         "build_sector_strength",
-        lambda repo, **kwargs: [_SectorRow(date(2026, 2, 3), "concept:all:Alpha")],
+        lambda repo, **kwargs: [_SectorRow(date(2026, 2, 3), "concept:all:Alpha", {
+            "status": "partial", "member_history_coverage": {"incomplete_dates": ["2026-02-02"]},
+        })],
     )
 
-    result = rps.get_sector_strength(_request(), as_of=date(2026, 2, 3), kind="concept", level=None)
+    result = rps.get_sector_strength(_request(), as_of=date(2026, 2, 3), kind="concept", level=None, source="sw_ths")
 
     assert result == {
-        "rows": [{"as_of": "2026-02-03", "sector_id": "concept:all:Alpha"}],
+        "rows": [{"as_of": "2026-02-03", "sector_id": "concept:all:Alpha", "data_quality": {
+            "status": "partial", "member_history_coverage": {"incomplete_dates": ["2026-02-02"]},
+        }}],
         "total": 1,
         "requested_as_of": "2026-02-03",
+        "source": "sw_ths",
     }
 
 

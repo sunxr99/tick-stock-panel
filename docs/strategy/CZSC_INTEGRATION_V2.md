@@ -1,6 +1,6 @@
 # CZSC V2 集成入口
 
-后端入口是 `backend/app/custom/chanlun.py::setup` 注册的 `GET /api/chan/analyze`；前端入口是 `frontend/src/custom/chanlun/extension.tsx`。个股详情保持只读；另有日线 B 点选股策略。两者均未接入监控、自动交易或 `CzscTrader`。
+后端入口是 `backend/app/custom/chanlun.py::setup` 注册的 `GET /api/chan/analyze`；前端入口是 `frontend/src/custom/chanlun/extension.tsx`。个股详情保持只读；另有日线 B 点选股策略。两者均未接入监控、自动交易或 `CzscTrader`。个股详情中的缠论结构默认折叠；未执行分析时不占用图表高度，展开后仍需主动点击“开始分析”。
 
 ## 日线 B 点选股
 

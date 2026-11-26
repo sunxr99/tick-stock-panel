@@ -4,9 +4,10 @@ import { Loader2, Trash2, Download, Calendar } from 'lucide-react'
 import { api } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { MissingCapChip } from '@/lib/capability-labels'
+import { TushareMinuteSync } from './TushareMinuteSync'
 
 // hasCap: 分钟K能力当前是否可用 (路由矩阵判定, 生效源含插件/自定义源)
-export function MinuteSyncConfig({ hasCap, onJobStart }: { hasCap: boolean; onJobStart?: (jobId: string) => void }) {
+export function MinuteSyncConfig({ hasCap, busy, onJobStart }: { hasCap: boolean; busy?: boolean; onJobStart?: (jobId: string) => void }) {
   const qc = useQueryClient()
   const prefs = useQuery({
     queryKey: QK.preferences,
@@ -62,7 +63,7 @@ export function MinuteSyncConfig({ hasCap, onJobStart }: { hasCap: boolean; onJo
   // 手动获取 (两个独立按钮, 各自指定天数, 不影响自动同步偏好)
   const [fetchingMode, setFetchingMode] = useState<'' | '40d' | '1y'>('')
   const handleFetch = (mode: '40d' | '1y') => {
-    if (!hasMinuteCap) return
+    if (!hasMinuteCap || busy) return
     // 单次获取 = 按「分段大小」拉一段 (向前扩展); 1年 = 向全库最早分钟数据继续扩展365天。
     const fetchDays = mode === '40d' ? localSegment : 365
     setFetchingMode(mode)
@@ -161,7 +162,7 @@ export function MinuteSyncConfig({ hasCap, onJobStart }: { hasCap: boolean; onJo
         <div className="grid grid-cols-2 gap-2">
         <button
           onClick={() => handleFetch('40d')}
-          disabled={!hasMinuteCap || fetchingMode !== ''}
+          disabled={!hasMinuteCap || busy || fetchingMode !== ''}
           className="inline-flex flex-col items-center justify-center gap-0.5 px-2 py-2 rounded-btn bg-accent/90 text-foreground text-xs font-medium hover:bg-accent disabled:opacity-40 transition-colors duration-150"
         >
           {fetchingMode === '40d' ? (
@@ -172,7 +173,7 @@ export function MinuteSyncConfig({ hasCap, onJobStart }: { hasCap: boolean; onJo
         </button>
         <button
           onClick={() => handleFetch('1y')}
-          disabled={!hasMinuteCap || fetchingMode !== ''}
+          disabled={!hasMinuteCap || busy || fetchingMode !== ''}
           className="inline-flex flex-col items-center justify-center gap-0.5 px-2 py-2 rounded-btn border border-amber-400/40 bg-amber-400/10 text-amber-400 text-xs font-medium hover:bg-amber-400/20 disabled:opacity-40 transition-colors duration-150"
         >
           {fetchingMode === '1y' ? (
@@ -188,10 +189,12 @@ export function MinuteSyncConfig({ hasCap, onJobStart }: { hasCap: boolean; onJo
         </div>
       </div>
 
+      <TushareMinuteSync busy={busy} onJobStart={onJobStart} />
+
       {/* 区块 C: 清空 (危险操作, 独立分隔) */}
       <button
         onClick={() => setConfirmClear(true)}
-        disabled={clearMutation.isPending}
+        disabled={clearMutation.isPending || busy}
         title="清空分钟K数据"
         className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-btn border border-danger/30 text-danger/80 text-xs font-medium hover:bg-danger/10 disabled:opacity-40 transition-colors duration-150"
       >

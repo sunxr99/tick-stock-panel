@@ -8,9 +8,10 @@ import polars as pl
 
 from app.services.volume_profile import (
     DataGranularity,
-    ExtensionState,
-    PositionState,
-    ProfileQuality,
+    ProfileType,
+    VolumeProfileEngine,
+    VolumeProfileMode,
+    VolumeProfileRequest,
 )
 from app.strategy.engine import StrategyDataContext, StrategyEngine
 from app.wyckoff.config import FunnelConfig
@@ -198,28 +199,32 @@ def test_engine_keeps_wyckoff_snapshot_once_at_result_level(monkeypatch) -> None
     monkeypatch.setattr(
         "app.services.wyckoff_candidate_ranking.rank_wyckoff_candidates", _rank
     )
-    def profile(extension):
-        return SimpleNamespace(
-            quality=ProfileQuality.FULL,
+    def profile():
+        return VolumeProfileEngine().build_profile(
+            [{"date": "2026-07-20", "low": 9.0, "high": 11.0, "close": 10.5, "volume": 1200}],
+            VolumeProfileRequest(ProfileType.VP5, pd.Timestamp("2026-07-20").date()),
+            symbol="000001.SZ",
             data_granularity=DataGranularity.MINUTE_1M,
-            fallback_used=False,
-            extension_context=extension,
-            position_context=PositionState.ABOVE_VAH,
-            acceptance_context="ACCEPTANCE_D",
+            required_trading_days=5, actual_trading_days=5,
+            expected_minute_bars=1200, actual_minute_bars=1200, minute_coverage_ratio=1.0,
         )
+    vp_calls = []
+
+    def prepare(_self, **kwargs):
+        vp_calls.append(kwargs["mode"])
+        return object()
+
+    def build_batch(_self, _context, *, symbols, mode):
+        vp_calls.append(mode)
+        return {symbol: {"vp5": profile()} for symbol in symbols}
+
     monkeypatch.setattr(
         "app.services.volume_profile.VolumeProfileService.prepare_batch_context",
-        lambda *_args, **_kwargs: object(),
+        prepare,
     )
     monkeypatch.setattr(
         "app.services.volume_profile.VolumeProfileService.build_batch",
-        lambda _self, _context, *, symbols, mode: {
-            symbol: {
-                "vp20": profile(ExtensionState.EXTREME if symbol == "000001.SZ" else ExtensionState.NORMAL),
-                "vp60": profile(ExtensionState.NORMAL),
-            }
-            for symbol in symbols
-        },
+        build_batch,
     )
     history = pl.DataFrame({
         "symbol": ["000001.SZ", "000002.SZ"],
@@ -276,18 +281,27 @@ def test_engine_keeps_wyckoff_snapshot_once_at_result_level(monkeypatch) -> None
     assert result.rows[0]["research_candidate_score"] == 76.0
     assert result.rows[0]["research_candidate_score_status"] == "UNVERIFIED_RESEARCH"
     assert result.rows[0]["score"] is None
-    assert result.rows[0]["vp_risk_bucket"] == "EXTREME"
+    assert result.rows[0]["vp_risk_bucket"] is None
+    assert result.rows[0]["vp_risk_score"] is None
+    assert result.rows[0]["vp_profile"] == "VP5"
+    assert result.rows[0]["vp5_quality"] == "FULL"
+    assert result.rows[0]["vp5_complete"] is True
+    assert result.rows[0]["vp5_poc"] is not None
+    assert "vp20_extension" not in result.rows[0]
+    assert "vp5_acceptance" not in result.rows[0]
+    assert vp_calls == [VolumeProfileMode.SHORT_TERM, VolumeProfileMode.SHORT_TERM]
     assert result.rows[0]["timing_status"] is None
     assert result.evidence["all_wyckoff_candidate_count"] == 2
     assert result.evidence["wyckoff_research_trigger_count"] == 0
     assert result.evidence["wyckoff_research_trigger_affects_formal_selection"] is False
-    assert result.evidence["risk_distribution"] == {
-        "EXTREME": 1,
-        "HIGH": 0,
-        "MEDIUM": 0,
-        "LOW": 1,
-        "UNKNOWN": 0,
+    assert result.evidence["vp5_quality_distribution"] == {
+        "FULL": 2,
+        "PARTIAL": 0,
+        "INSUFFICIENT": 0,
+        "UNAVAILABLE": 0,
+        "NOT_COVERED": 0,
     }
+    assert "risk_distribution" not in result.evidence
     assert result.rows[0]["research_context_score"] == 80.0
     assert result.rows[1]["research_context_score"] == 79.0
     assert [row["symbol"] for row in result.rows] == ["000001.SZ", "000002.SZ"]

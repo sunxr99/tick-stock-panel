@@ -47,6 +47,37 @@ def _mapping() -> pl.DataFrame:
     })
 
 
+@pytest.mark.parametrize("missing_offset", [-2, -25])
+def test_member_history_gaps_are_partial_even_when_target_day_is_full(monkeypatch, missing_offset):
+    stocks, benchmark, dates = _frames()
+    stocks = stocks.filter(~((pl.col("symbol") == "AAB.SH") &
+                             (pl.col("date") == dates[missing_offset])))
+    monkeypatch.setattr(rps_rotation, "_load_concept_map_df", lambda *_: (_mapping(), 2))
+    results = rps_rotation.build_sector_strength(_Repo(stocks, benchmark), as_of=dates[-1])
+    alpha = next(row for row in results if row.name == "Alpha")
+    assert alpha.coverage_ratio == 1.0
+    assert alpha.score is not None  # disclose quality; do not change the scoring formula
+    assert alpha.data_quality["status"] == "partial"
+    history = alpha.data_quality["member_history_coverage"]
+    assert history["incomplete_dates"] == [dates[missing_offset].isoformat()]
+    assert history["min_coverage_ratio"] == 0.5
+    assert history["missing_member_sessions"] == 1
+    assert history["windows"]["20d"]["status"] == ("partial" if missing_offset == -2 else "complete")
+    beta = next(row for row in results if row.name == "Beta")
+    assert beta.data_quality["status"] == "complete"
+
+
+def test_member_history_quality_counts_null_returns_as_unavailable(monkeypatch):
+    stocks, benchmark, dates = _frames()
+    stocks = stocks.with_columns(pl.when((pl.col("symbol") == "AAB.SH") &
+                                        (pl.col("date") == dates[-2]))
+                                .then(None).otherwise(pl.col("change_pct")).alias("change_pct"))
+    monkeypatch.setattr(rps_rotation, "_load_concept_map_df", lambda *_: (_mapping(), 2))
+    alpha = next(row for row in rps_rotation.build_sector_strength(
+        _Repo(stocks, benchmark), as_of=dates[-1]) if row.name == "Alpha")
+    assert alpha.data_quality["status"] == "partial"
+
+
 def test_canonical_member_map_does_not_double_count_bare_and_qualified_keys() -> None:
     member_map = canonicalize_member_map(pl.DataFrame({
         "_sym_up": ["600000", "600000.SH", "000001", "000001.SZ", "920122", "920122.BJ"],
@@ -78,7 +109,7 @@ def test_tdx_industry_keeps_flat_board_ids_and_provenance(monkeypatch) -> None:
         "tdx_industry:all:881001.TDX",
     ]
     assert results[0].name == "Broad [880001.TDX]"
-    assert results[0].data_quality["membership_source"] == "tushare_tdx_member_daily_snapshot"
+    assert results[0].data_quality["membership_source"] == "tdx_member_daily_snapshot"
 
 
 def test_industry_sparse_gate_excludes_groups_before_sector_ranking(monkeypatch) -> None:

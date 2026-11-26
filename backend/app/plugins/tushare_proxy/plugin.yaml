@@ -1,0 +1,8 @@
+name: tushare_proxy
+display_name: "Tushare 中转"
+runtime: python
+entry: app.plugins.tushare_proxy.provider:TushareProxyProvider
+check: app.plugins.tushare_proxy.provider:availability
+datasets: [daily, minute]
+description: "通过 TUSHARE_TOKEN 和 TUSHARE_API_URL 配置的 Tushare 兼容中转，提供 A 股日 K 与分钟 K。"
+install_hint: "在 backend/.env 配置 TUSHARE_TOKEN 和 TUSHARE_API_URL，并安装 tushare。"

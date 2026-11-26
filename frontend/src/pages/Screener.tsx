@@ -65,7 +65,15 @@ function RightSideCandidateSummary({ result }: { result: ScreenerResult }) {
   const vpCoverageCount = numericEvidence(evidence.vp_research_coverage_count)
   const sourceCount = numericEvidence(evidence.all_wyckoff_candidate_count)
   const researchTriggerCount = numericEvidence(evidence.wyckoff_research_trigger_count)
-  const distribution = evidence.risk_distribution
+  const shortTermVp = evidence.vp_profile === 'VP5'
+  const distribution = shortTermVp ? evidence.vp5_quality_distribution : evidence.risk_distribution
+  const groups = shortTermVp ? [
+    { key: 'FULL', label: '完整', hint: '五日分钟分布可用', className: 'border-sky-400/30 bg-sky-400/10 text-sky-300' },
+    { key: 'PARTIAL', label: '部分覆盖', hint: '存在缺失或异常，仅供观察', className: 'border-amber-400/30 bg-amber-400/10 text-amber-300' },
+    { key: 'INSUFFICIENT', label: '分钟不足', hint: '不使用日线替代', className: 'border-amber-400/30 bg-amber-400/10 text-amber-300' },
+    { key: 'UNAVAILABLE', label: '不可计算', hint: '历史不足或截止日缺数', className: 'border-border bg-surface text-muted' },
+    { key: 'NOT_COVERED', label: '未覆盖', hint: '未进入本次 VP 计算范围', className: 'border-border bg-surface text-muted' },
+  ] : RIGHT_SIDE_RISK_BUCKETS
   const counts = distribution && typeof distribution === 'object'
     ? distribution as Record<string, unknown>
     : {}
@@ -76,19 +84,21 @@ function RightSideCandidateSummary({ result }: { result: ScreenerResult }) {
         <div>
           <div className="flex items-center gap-2 text-sm font-medium text-foreground">
             <span>Wyckoff 正式候选池</span>
-            {vpCoverageLimit != null && <span className="rounded-full bg-accent/10 px-2 py-0.5 text-xs text-accent">VP 研究覆盖 {vpCoverageCount ?? 0}/{vpCoverageLimit}</span>}
+            {vpCoverageLimit != null && <span className="rounded-full bg-accent/10 px-2 py-0.5 text-xs text-accent">{shortTermVp ? 'VP5 短线观察' : '旧版 VP20/VP60'} · 研究覆盖 {vpCoverageCount ?? 0}/{vpCoverageLimit}</span>}
           </div>
           <p className="mt-1 text-xs text-muted">
             {sourceCount != null ? `L3 正式候选 ${sourceCount} 只` : ''}
             {researchTriggerCount != null ? `；L4 研究触发 ${researchTriggerCount} 只（不构成交易信号）` : ''}
             {(sourceCount != null || researchTriggerCount != null) ? ' → ' : ''}
-            正式入选仅由 L3 与基础过滤决定。Legacy StrengthScore 仅作未验证的研究排序；SW2+SW3 V2 仅供展示与消融研究；VP 仅作研究风险路由。
+            {shortTermVp
+              ? '正式入选仅由 L3 与基础过滤决定。研究分数保持原有顺序；VP5 展示最近五个交易日的分钟成交位置，不参与筛选、风险评分或排序。'
+              : '正式入选仅由 L3 与基础过滤决定。Legacy StrengthScore 仅作未验证的研究排序；Sector/RS 仅供展示与消融研究；此归档使用旧版 VP20/VP60 风险路由。重新执行可生成 VP5 观察。'}
           </p>
         </div>
         <span className="text-xs text-muted">候选：{result.total}</span>
       </div>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-        {RIGHT_SIDE_RISK_BUCKETS.map(bucket => (
+        {groups.map(bucket => (
           <div key={bucket.key} className={`rounded-btn border px-2.5 py-2 ${bucket.className}`} title={bucket.hint}>
             <div className="flex items-center justify-between gap-2 text-[11px] font-medium">
               <span>{bucket.label}</span>
@@ -98,7 +108,9 @@ function RightSideCandidateSummary({ result }: { result: ScreenerResult }) {
           </div>
         ))}
       </div>
-      <p className="text-[11px] text-muted">风险分组描述 VP 位置与潜在回撤路径，不构成买入、卖出或优劣判断；跌破 VAL 至少标为 HIGH。组内仅按未验证研究排序展示。</p>
+      <p className="text-[11px] text-muted">{shortTermVp
+        ? '质量统计覆盖全部候选；未覆盖不等于数据不足。将鼠标移至个股 VP5 位置，可查看价格水平、请求及实际日期、覆盖率、距离和迁移数值。'
+        : '旧版风险分组不代表 VP5 结论；跌破 VAL 至少标为 HIGH。组内仅按未验证研究排序展示。'}</p>
     </div>
   )
 }
@@ -324,11 +336,12 @@ export function Screener() {
 
   // 进入页面自动跑策略池中的策略，获取命中数 (仅日线策略; 分钟策略手动单跑)
   const runAll = useMutation({
-    mutationFn: ({ date, strategyIds }: { date?: string; strategyIds?: string[] } = {}) =>
+    mutationFn: ({ date, strategyIds, forceRecompute }: { date?: string; strategyIds?: string[]; forceRecompute?: boolean } = {}) =>
       api.screenerRunAll(
         date,
         strategyIds ?? dailyPoolIds,
         assetType,
+        forceRecompute,
       ),
     onSuccess: (data) => {
       if (data.as_of) setAsOf(data.as_of)
@@ -351,7 +364,7 @@ export function Screener() {
   // 用 ref 同步门闩，避免同一渲染周期内 isPending 尚未更新导致重复触发
   const runAllPendingRef = useRef(false)
   const requestRunAll = useCallback((
-    vars: { date?: string; strategyIds?: string[] } = {},
+    vars: { date?: string; strategyIds?: string[]; forceRecompute?: boolean } = {},
     options?: Parameters<typeof runAll.mutate>[1],
   ) => {
     if (runAllPendingRef.current || runAll.isPending) return
@@ -581,8 +594,8 @@ export function Screener() {
 
   // 执行周期由策略自身声明决定: 日线走盘后缓存/单跑, 分钟走本地分钟K分区实时跑
   const run = useMutation({
-    mutationFn: ({ id, date, timeframe: tf }: { id: string; date: string; timeframe: '1d' | '1m' }) =>
-      api.screenerRunPreset(id, undefined, date || undefined, extColumnsParam || undefined, assetType, tf),
+    mutationFn: ({ id, date, timeframe: tf, forceRecompute = false }: { id: string; date: string; timeframe: '1d' | '1m'; forceRecompute?: boolean }) =>
+      api.screenerRunPreset(id, undefined, date || undefined, extColumnsParam || undefined, assetType, tf, forceRecompute),
     onSuccess: (data, vars) => {
       setResult(data)
       // 同步更新卡片上的命中数
@@ -604,7 +617,7 @@ export function Screener() {
       || run.isPending
     ) return
     if (result.rows.some(row => !hasCurrentCzscEventIdentity(row))) {
-      run.mutate({ id: CZSC_DAILY_BUY_POINT_ID, date: asOf, timeframe: '1d' })
+      run.mutate({ id: CZSC_DAILY_BUY_POINT_ID, date: asOf, timeframe: '1d', forceRecompute: true })
     }
   }, [activeStrategy, asOf, result, run, showAll])
 
@@ -666,12 +679,12 @@ export function Screener() {
     },
   })
 
-  // 重新运行策略：重载策略文件 + 重跑全部策略，刷新符合条件的个股
+  // 重载策略代码必须跳过历史归档，否则新公式会被旧结果掩盖。
   const reloadStrategies = useMutation({
     mutationFn: api.strategyReload,
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['screener-strategies'] })
-      if (asOf) requestRunAll({ date: asOf })
+      if (asOf) requestRunAll({ date: asOf, forceRecompute: true })
     },
   })
 
@@ -1003,6 +1016,18 @@ export function Screener() {
                       {batchAdd.isPending ? '添加中…' : '批量加自选'}
                     </WatchlistAddMenu>
                   )}
+                  {!showAll && result && activeStrategy && assetType === 'stock' && activeStrategyTimeframe === '1d' && (
+                    <button
+                      type="button"
+                      onClick={() => run.mutate({ id: activeStrategy, date: asOf, timeframe: '1d', forceRecompute: true })}
+                      disabled={run.isPending}
+                      title="跳过当前归档，按现有数据和参数重新计算并覆盖该归档"
+                      className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-btn border border-border bg-surface text-xs font-medium text-secondary hover:text-accent hover:border-accent/50 disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${run.isPending ? 'animate-spin' : ''}`} />
+                      重新执行
+                    </button>
+                  )}
                   <button
                     onClick={() => setCustomizerOpen(true)}
                     title="列表配置"
@@ -1022,6 +1047,11 @@ export function Screener() {
                       <Clock className="h-3 w-3" />
                       <span className="num">{result.elapsed_ms.toFixed(1)} ms</span>
                     </div>
+                  )}
+                  {!showAll && result?.archive && (
+                    <span className="text-[11px] text-muted" title={result.archive.path}>
+                      {result.archive.status === 'hit' ? '已复用归档' : '已更新归档'}
+                    </span>
                   )}
                   {/* 分时截断提示: 超数据源批量上限时在工具栏内联显示, 可关闭 */}
                   {intradayTruncated && !intradayCapDismissed && (

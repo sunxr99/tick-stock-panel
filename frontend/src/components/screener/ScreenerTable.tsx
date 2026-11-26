@@ -24,6 +24,7 @@ import {
 } from '@/components/DimensionMembersDialog'
 import { toNavItems, type NavItem } from '@/components/StockPreviewDialog'
 import { cn } from '@/lib/cn'
+import { Vp5Observation } from './Vp5Observation'
 
 const VP_RISK_BADGE: Record<string, { label: string; className: string; groupLabel: string }> = {
   EXTREME: { label: '极高风险', className: 'border-rose-500/30 bg-rose-500/10 text-rose-300', groupLabel: '🔥 EXTREME · 高动量 / 高路径风险' },
@@ -361,6 +362,7 @@ export function ScreenerTable({
   if (activeStrategy === 'wyckoff_funnel') {
     let previousBucket: string | null = null
     for (const row of rows) {
+      if (row.vp_profile === 'VP5') continue
       const bucket = String(row.vp_risk_bucket ?? 'UNKNOWN')
       if (bucket !== previousBucket) riskGroupStarts.add(String(row.symbol))
       previousBucket = bucket
@@ -440,7 +442,8 @@ export function ScreenerTable({
       case 'symbol': {
         const board = boardTag(r.symbol)
         const inWatchlist = watchlistSet.has(r.symbol)
-        const riskBucket = activeStrategy === 'wyckoff_funnel'
+        const shortTermVp = activeStrategy === 'wyckoff_funnel' && r.vp_profile === 'VP5'
+        const riskBucket = activeStrategy === 'wyckoff_funnel' && !shortTermVp
           ? String(r.vp_risk_bucket ?? 'UNKNOWN')
           : null
         const riskPresentation = riskBucket ? VP_RISK_BADGE[riskBucket] ?? VP_RISK_BADGE.UNKNOWN : null
@@ -510,6 +513,7 @@ export function ScreenerTable({
                 )
               )}
             </div>
+            {shortTermVp && <Vp5Observation row={r} />}
           </td>
         )
       }
@@ -544,7 +548,7 @@ export function ScreenerTable({
                 <span className="text-muted">研究 #{r.research_candidate_rank ?? '—'}</span>
                 <span
                   className="cursor-help text-accent font-medium"
-                  title={`未验证研究排序：Legacy StrengthScore，不决定 Wyckoff 正式入选。\n研究 OpportunityScore V2 = 40% SectorScore + 60% RSScore\nSector：SW2 70% + SW3 30% = ${r.sector_score_v2 ?? '—'}\nRS：Market 40% + SW2 40% + SW3 20% = ${r.rs_score_v2 ?? '—'}\nVP 仅作风险路由，不参与扣分或过滤。\n\n${wyckoffResearchDetail(r)}`}
+                  title={`未验证研究排序：Legacy StrengthScore，不决定 Wyckoff 正式入选。\n研究 OpportunityScore V2 = 40% SectorScore + 60% RSScore\nSector：SW2 70% + SW3 30% = ${r.sector_score_v2 ?? '—'}\nRS：Market 40% + SW2 40% + SW3 20% = ${r.rs_score_v2 ?? '—'}\n${r.vp_profile === 'VP5' ? 'VP5 仅描述短期成交位置，不提供风险评分，不影响排序或入选。' : '旧版 VP20/VP60 研究风险路由，不参与扣分或过滤。'}\n\n${wyckoffResearchDetail(r)}`}
                   aria-label="查看研究候选排序详情"
                 >
                   {displayScore != null ? Number(displayScore).toFixed(1) : '—'}

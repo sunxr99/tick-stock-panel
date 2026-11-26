@@ -46,6 +46,7 @@ _table_cache: dict[str, dict | None] = {
     "adj_factor": None,
     "instruments": None,
     "financials": None,
+    "tdx": None,
 }
 _table_cache_ts: dict[str, float] = {k: 0.0 for k in _table_cache}
 _table_cache_lock = threading.Lock()
@@ -436,6 +437,60 @@ def _safe_aggregate_financials(repo) -> dict | None:
     }
 
 
+def _safe_aggregate_tdx(repo) -> dict | None:
+    """Summarize stored TDX 88-board facts using only the latest member snapshot."""
+    import polars as pl
+
+    data_dir = repo.store.data_dir
+    index_path = data_dir / "tdx_board_history_recent" / "tdx_index.parquet"
+    if not index_path.exists():
+        return None
+    try:
+        columns = ["trade_date", "ts_code", "idx_type"]
+        if "snapshot_scope" in pl.read_parquet_schema(index_path):
+            columns.append("snapshot_scope")
+        index = pl.read_parquet(index_path, columns=columns)
+    except Exception as exc:
+        logger.debug("aggregate TDX index failed: %s", exc)
+        return None
+    if index.is_empty():
+        return None
+
+    dates = sorted({str(value) for value in index.get_column("trade_date").drop_nulls().to_list()})
+    if not dates:
+        return None
+    latest = dates[-1]
+    current = index.filter(pl.col("trade_date").cast(pl.Utf8) == latest)
+    members_path = data_dir / "tdx_board_history_recent" / "tdx_members" / f"trade_date={latest}" / "part.parquet"
+    if not members_path.exists():
+        return None
+    try:
+        members = pl.read_parquet(members_path, columns=["con_code"])
+    except Exception as exc:
+        logger.debug("aggregate TDX members failed: %s", exc)
+        return None
+
+    industry = current.filter(pl.col("idx_type") == "行业板块")
+    resonance_industry = industry.filter(
+        pl.col("ts_code").cast(pl.Utf8).str.slice(0, 4).is_in(["8810", "8811", "8812", "8813", "8814"])
+    )
+    return {
+        # Use the latest point-in-time membership relations as the card headline.
+        "rows": members.height,
+        "earliest_date": dates[0],
+        "latest_date": latest,
+        "symbols_covered": members.get_column("con_code").n_unique() if not members.is_empty() else 0,
+        "trading_days": len(dates),
+        "board_count": current.get_column("ts_code").n_unique(),
+        "industry_board_count": industry.get_column("ts_code").n_unique(),
+        "resonance_industry_board_count": resonance_industry.get_column("ts_code").n_unique(),
+        "snapshot_scope": "fine_industry" if (
+            "snapshot_scope" in current.columns
+            and current.get_column("snapshot_scope").eq("fine_industry").any()
+        ) else "full",
+    }
+
+
 def _scan_dir_stats(dirpath: Path) -> tuple[int, float]:
     """单次遍历统计目录下文件数和总大小(MB)。比 rglob+stat 快很多。"""
     if not dirpath.exists():
@@ -497,6 +552,7 @@ def _compute_storage(data_dir: Path) -> dict:
         "adj_factor": data_dir / "adj_factor",
         "instruments": data_dir / "instruments",
         "ext_data": data_dir / "ext_data",
+        "tdx": data_dir / "tdx_board_history_recent",
     }
     stats = {}
     total_size = 0
@@ -600,6 +656,7 @@ def status(request: Request) -> dict:
         "adj_factor":  _get_table_stats("adj_factor",  lambda: _safe_aggregate_adj_factor(repo)),
         "instruments": _get_table_stats("instruments", lambda: _safe_aggregate_instruments(repo)),
         "financials":  _get_table_stats("financials",  lambda: _safe_aggregate_financials(repo)),
+        "tdx":         _get_table_stats("tdx",         lambda: _safe_aggregate_tdx(repo)),
 
         # 文件层面信息(缓存)
         "storage": _get_storage(data_dir),

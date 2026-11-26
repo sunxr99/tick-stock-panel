@@ -19,6 +19,7 @@ from app.services.rps_rotation import (
     _history_dates,
     _load_concept_map_df,
     _market_daily_returns,
+    _member_history_coverage,
     _normalized_map,
     _rank_values,
     _window_return,
@@ -379,6 +380,16 @@ def build_relative_strength(
         members_by_sector[sector_id].add(symbol)
         contexts_by_symbol[symbol].append(row)
 
+    coverage_counts: dict[str, dict[date, int]] = defaultdict(dict)
+    for row in stock_frame.join(membership.select("_sym_up", "sector_id"), on="_sym_up").group_by(
+        "sector_id", "date"
+    ).agg(pl.col("_sym_up").n_unique().alias("count")).iter_rows(named=True):
+        coverage_counts[str(row["sector_id"])][row["date"]] = int(row["count"])
+    history_coverage = {
+        sector_id: _member_history_coverage(coverage_counts[sector_id], dates, len(members), _RS_WINDOWS)
+        for sector_id, members in members_by_sector.items()
+    }
+
     sector_vs: dict[str, dict[int, dict[str, float]]] = {}
     sector_percentiles: dict[str, dict[int, dict[str, float]]] = {}
     sector_scores: dict[str, dict[str, float]] = {}
@@ -457,7 +468,7 @@ def build_relative_strength(
                 sector_ids=all_sector_ids[symbol],
                 membership_as_of=(
                     target
-                    if membership_source in {"tushare_sw_index_member_all", "tushare_tdx_member_daily_snapshot"}
+                    if membership_source in {"tushare_sw_index_member_all", "tdx_member_daily_snapshot"}
                     else None
                 ),
                 sector_id=sector_id,
@@ -507,7 +518,8 @@ def build_relative_strength(
                 rs_state=None,
                 state_reasons=("state_history_not_requested",),
                 data_quality={
-                    "status": "complete" if rs_score is not None else "partial",
+                    "status": "complete" if rs_score is not None and history_coverage[sector_id]["status"] == "complete" else "partial",
+                    "sector_member_history_coverage": history_coverage[sector_id],
                     "missing_stock_return_windows": missing_stock_windows,
                     "missing_benchmark_return_windows": missing_benchmark_windows,
                     "missing_sector_return_windows": missing_sector_windows,
@@ -590,7 +602,10 @@ def build_relative_strength(
         ]
         data_quality = {
             **result.data_quality,
-            "state_status": "complete" if state is not None else "partial",
+            "state_status": "complete" if state is not None
+            and result.data_quality["status"] == "complete"
+            and all(prior is not None and prior.data_quality["status"] == "complete"
+                    for prior in (previous_1d, previous_3d)) else "partial",
             "state_missing_components": missing_state_components,
         }
         updated.append(replace(

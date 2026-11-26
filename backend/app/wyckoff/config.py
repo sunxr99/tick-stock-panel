@@ -121,6 +121,7 @@ class FunnelConfig:
     # for an explicitly configured research run, but must not silently change
     # the production candidate universe.
     use_concept_map: bool = False
+    # ``pytdx`` uses a complete same-day 881 observation for L3 only.
     # ``tdx`` uses daily 88-board member snapshots.  ``sw_ths`` preserves the
     # original THS-concept + SW1-fallback path and remains available for a
     # later explicit switch without altering any L1/L2/L3 thresholds.

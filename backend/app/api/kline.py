@@ -1,27 +1,71 @@
 """K 线 / 同步 API。"""
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures as _cf
+import contextlib
 import gzip
 import json
 import logging
 import math
+from collections.abc import Coroutine
 from datetime import date, datetime, time, timedelta
-from pathlib import Path
-from zoneinfo import ZoneInfo
 from functools import lru_cache
-from typing import Optional
+from pathlib import Path
+from typing import Annotated, Any
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
-from app.indicators.pipeline import compute_enriched, compute_enriched_single
+from app.db_safe import is_valid_ext_ident
+from app.indicators.pipeline import compute_enriched
 from app.market_time import cn_now, cn_today, in_continuous_session
 from app.price_limits import is_risk_warning_name, price_limit_pct
-from app.db_safe import is_valid_ext_ident
 from app.services import kline_sync
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/kline", tags=["kline"])
+_background_tasks: set[asyncio.Task[None]] = set()
+# 长任务使用独立线程池,避免占用 FastAPI 默认线程池。
+_long_task_executor = _cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="long-task")
+
+
+def _start_background_task(coro: Coroutine[Any, Any, None]) -> None:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+@router.get("/volume-profile")
+def get_volume_profile(
+    request: Request,
+    symbol: Annotated[str, Query(description="股票代码, 如 000001.SZ")],
+    as_of: Annotated[date, Query(description="图表末根 K 线的交易日")],
+    days: Annotated[int, Query(ge=1, le=60, description="最近 N 个股票交易日")] = 5,
+):
+    """按本地 1 分钟 K 计算成交量分布; 数据不足时不返回价格水平。"""
+    from app.services.volume_profile import ProfileQuality, VolumeProfileService
+
+    repo = request.app.state.repo
+    if repo.resolve_asset_type(symbol) != "stock":
+        raise HTTPException(status_code=422, detail="VP 目前只支持股票")
+    result = VolumeProfileService(repo).build_window(symbol, as_of, days)
+    usable = result.quality in {ProfileQuality.FULL, ProfileQuality.PARTIAL}
+    return {
+        "symbol": symbol,
+        "days": days,
+        "as_of": result.as_of,
+        "requested_start": result.requested_start,
+        "data_start": result.data_start,
+        "data_end": result.data_end,
+        "quality": result.quality,
+        "unavailable_reason": result.unavailable_reason,
+        "minute_coverage_ratio": result.minute_coverage_ratio,
+        "poc": result.poc if usable else None,
+        "vah": result.vah if usable else None,
+        "val": result.val if usable else None,
+    }
 
 
 def _gzip_payload(request: Request, payload: dict, *, pref_key: str) -> dict | Response:
@@ -80,7 +124,7 @@ def _name_pinyin_keys(name: str) -> tuple[str, ...]:
     非汉字字符原样保留: '万科A' -> ('WKA',)。
     股票名总量有限且不变, lru_cache 命中后单次查询 ≈ dict 查找, 全市场遍历 < 1ms。
     """
-    from pypinyin import pinyin, Style
+    from pypinyin import Style, pinyin
     if not name:
         return ()
     keys = [""]
@@ -107,7 +151,7 @@ def _init_pinyin_dict() -> None:
             "长城": [["cháng", "zhǎng"], ["chéng"]],
             "长江": [["cháng", "zhǎng"], ["jiāng"]],
         })
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning("pypinyin phrases dict load failed (polyphone coverage may degrade): %s", exc)
 
 
@@ -157,7 +201,7 @@ def search_instruments(
     keyword = q.strip().upper()
     is_pinyin_query = keyword.isalpha() and keyword.isascii()
 
-    # code/symbol 前缀优先，再 name 包含匹配
+    # code/symbol 前缀优先,再 name 包含匹配
     prefix_mask = (
         pl.col("code").str.starts_with(keyword)
         | pl.col("symbol").str.to_uppercase().str.starts_with(keyword)
@@ -234,7 +278,7 @@ def _get_stock_info(repo, symbol: str) -> dict:
             "total_shares": hit["total_shares"][0],
             "float_shares": hit["float_shares"][0],
         }
-    except Exception:  # noqa: BLE001
+    except Exception:
         return {}
 
 
@@ -360,25 +404,22 @@ def get_daily(
     request: Request,
     symbol: str = Query(..., description="标的代码,如 000001.SZ"),
     days: int = Query(120, ge=10, le=2000),
-    start_date: Optional[str] = Query(None, description="起始日期 YYYY-MM-DD, 优先于 days"),
-    end_date: Optional[str] = Query(None, description="截止日期 YYYY-MM-DD, 默认今天"),
-    ext_columns: Optional[str] = Query(None, description="逗号分隔的 ext 列: config_id.field_name"),
+    start_date: str | None = Query(None, description="起始日期 YYYY-MM-DD, 优先于 days"),
+    end_date: str | None = Query(None, description="截止日期 YYYY-MM-DD, 默认今天"),
+    ext_columns: str | None = Query(None, description="逗号分隔的 ext 列: config_id.field_name"),
 ):
     """读取本地 enriched 表中某只股票的日 K。
 
     - 若 QuoteService 有实时行情, 追加/覆盖今日实时蜡烛
     - Free 用户: 若 enriched 表里没有该股票, 实时拉取 + 本地算 enriched 返回
-    - ext_columns: 可选，动态 LEFT JOIN 扩展数据表，结果平铺到 stock_info.ext 下
-      (key 为 "{config_id}__{field_name}")，供日K信息条等场景展示自定义字段
+    - ext_columns: 可选,动态 LEFT JOIN 扩展数据表,结果平铺到 stock_info.ext 下
+      (key 为 "{config_id}__{field_name}"),供日K信息条等场景展示自定义字段
     """
     import polars as pl
 
     repo = request.app.state.repo
     end = date.fromisoformat(end_date) if end_date else date.today()
-    if start_date:
-        start = date.fromisoformat(start_date)
-    else:
-        start = end - timedelta(days=days)
+    start = date.fromisoformat(start_date) if start_date else end - timedelta(days=days)
 
     asset_type = repo.resolve_asset_type(symbol)
     stock_info = _get_stock_info(repo, symbol) if asset_type == "stock" else _get_asset_info(repo, symbol, asset_type)
@@ -401,7 +442,7 @@ def get_daily(
             from app.tickflow.capabilities import Cap
             if capset and capset.has(Cap.ADJ_FACTOR):
                 factors = kline_sync.fetch_adj_factor_single(symbol)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.debug("单股除权因子拉取失败 %s: %s", symbol, e)
         enriched = compute_enriched(raw, factors=factors)
         rows = enriched.tail(days).to_dicts()
@@ -419,10 +460,10 @@ def get_daily(
     return _attach_ext(resp, repo, symbol, ext_columns)
 
 
-def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str]) -> dict:
-    """按 ext_columns 规格为单只股票 LEFT JOIN 扩展数据，平铺到 stock_info['ext']。
+def _attach_ext(resp: dict, repo, symbol: str, ext_columns: str | None) -> dict:
+    """按 ext_columns 规格为单只股票 LEFT JOIN 扩展数据,平铺到 stock_info['ext']。
 
-    key 形如 "{config_id}__{field_name}"，与自选列表 enriched 接口保持一致。
+    key 形如 "{config_id}__{field_name}",与自选列表 enriched 接口保持一致。
     委托 screener._load_ext_value_maps 取值: 复用其 (路径,mtime) 签名缓存,
     个股弹窗每秒重拉时不再重复读 ext parquet; 任何 ext 表/字段缺失都静默跳过。
     """
@@ -444,7 +485,7 @@ def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str]) -> di
     try:
         from app.api.screener import _load_ext_value_maps
         value_maps = _load_ext_value_maps(repo, ext_columns)
-    except Exception:  # noqa: BLE001
+    except Exception:
         value_maps = {}
 
     ext_values: dict = {}
@@ -477,7 +518,7 @@ def _maybe_inject_live_candle(request: Request, symbol: str, rows: list[dict], a
     if df_today.is_empty():
         return rows
 
-    # 非交易日（周末/假日）缓存的行情日期 != 今天，跳过注入避免产生重复蜡烛
+    # 非交易日(周末/假日)缓存的行情日期 != 今天,跳过注入避免产生重复蜡烛
     if not enriched_date or enriched_date != date.today():
         return rows
 
@@ -488,7 +529,7 @@ def _maybe_inject_live_candle(request: Request, symbol: str, rows: list[dict], a
         if not q:
             return rows
         q = q[0]
-    except Exception:  # noqa: BLE001
+    except Exception:
         return rows
 
     close_price = q.get("close")
@@ -526,7 +567,7 @@ def _maybe_inject_live_candle(request: Request, symbol: str, rows: list[dict], a
 
     # 如果已有今天的 enriched 行, 覆盖; 否则追加
     found = False
-    for i, r in enumerate(rows):
+    for r in rows:
         if str(r.get("date")) == today_str:
             r.update(live_row)
             found = True
@@ -548,7 +589,7 @@ class DailyBatchRequest:
 def get_daily_batch(request: Request, body: dict):
     """批量获取多只股票最近 N 天日K (OHLCV)。
 
-    用于自选列表迷你蜡烛图等场景，只返回基础列，不返回全部 enriched 指标。
+    用于自选列表迷你蜡烛图等场景,只返回基础列,不返回全部 enriched 指标。
     """
     symbols = body.get("symbols", [])
     days = body.get("days", 12)
@@ -557,8 +598,9 @@ def get_daily_batch(request: Request, body: dict):
     days = max(5, min(60, days))
 
     repo = request.app.state.repo
-    import polars as pl
     from datetime import date, timedelta
+
+    import polars as pl
 
     end = date.today()
     start = end - timedelta(days=days * 2)  # 多取一些确保交易日够
@@ -617,7 +659,9 @@ def get_minute_batch(request: Request, body: dict):
     - 需 Pro+ 权限 (kline.minute.batch)
     """
     from datetime import datetime
+
     import polars as pl
+
     from app.tickflow.capabilities import Cap
 
     symbols: list[str] = body.get("symbols", [])
@@ -714,11 +758,11 @@ def get_minute_batch(request: Request, body: dict):
     # - holes:  中间缺K (相邻间距非 1 分钟 / 非午休 91 分钟) → 全天重拉回填,
     #           否则"最后一根+1min"的增量窗口永远不会回看中间的洞。
     # - stale:  仅尾部落后 → 增量拉, 请求量从"每轮全天"降为"每轮一根"量级。
-    _LUNCH_GAP_MIN = 91  # 11:30 → 13:01
+    lunch_gap_min = 91  # 11:30 → 13:01
 
     def _has_holes(sub: pl.DataFrame) -> bool:
         gaps = sub["datetime"].diff().dt.total_minutes().drop_nulls()
-        return gaps.filter((gaps != 1) & (gaps != _LUNCH_GAP_MIN)).len() > 0
+        return gaps.filter((gaps != 1) & (gaps != lunch_gap_min)).len() > 0
 
     result: dict[str, list[dict]] = {}
     full_pull: list[str] = []          # 无数据或中间有洞 → 全天拉
@@ -789,7 +833,7 @@ def get_minute_batch(request: Request, body: dict):
             if isinstance(minute_dir, Path):
                 with repo._write_lock:
                     kline_sync._write_minute_partition(df_live, minute_dir)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.warning("minute-batch 补拉落盘失败 (降级为仅返回): %s", e)
         for part in df_live.partition_by("symbol", maintain_order=True):
             live_map[part["symbol"][0]] = part.sort("datetime")
@@ -843,9 +887,10 @@ def get_minute_batch(request: Request, body: dict):
 def get_minute_range(
     request: Request,
     symbol: str = Query(..., description="标的代码"),
-    days: int = Query(10, ge=1, le=20, description="最近交易日数量"),
+    days: int = Query(10, ge=1, le=60, description="最近交易日数量"),
+    as_of: Annotated[date | None, Query(description="截止交易日,默认今天")] = None,
 ):
-    """读取单只标的最近 N 个已落库交易日的分钟 K。"""
+    """读取单只标的截至指定日期最近 N 个已落库交易日的分钟 K。"""
     import polars as pl
 
     repo = request.app.state.repo
@@ -862,7 +907,7 @@ def get_minute_range(
         "requested_days": days,
     }
 
-    end = cn_today()
+    end = as_of or cn_today()
     start = end - timedelta(days=days * 3 + 20)
     minute = repo.get_minute_range([symbol], start, end, asset_type=asset_type)
     if minute.is_empty() or "datetime" not in minute.columns:
@@ -905,14 +950,14 @@ def get_minute_range(
 @router.get("/minute")
 def get_minute(
     request: Request,
-    symbol: str = Query(..., description="标的代码"),
-    trade_date: date | None = Query(None, alias="date", description="交易日期, 默认最新"),
-    live: bool = Query(False, description="当日盘中跳过本地优先, 直接实时拉取(个股详情分时轮询用)"),
+    symbol: Annotated[str, Query(description="标的代码")],
+    trade_date: Annotated[date | None, Query(alias="date", description="交易日期, 默认最新")] = None,
+    live: Annotated[bool, Query(description="当日盘中跳过本地优先, 直接实时拉取(个股详情分时轮询用)")] = False,
 ):
     """读取某只股票某天的分钟 K 线。
 
     - 本地有完整数据(240条) → 直接返回
-    - 本地无数据或不完整 → 从 TickFlow 实时拉取返回（不写入）
+    - 本地无数据或不完整 → 从 TickFlow 实时拉取返回(不写入)
     - live=true 且当日连续竞价时段 → 跳过本地优先直接实时拉取:
       盘中分钟增量落盘的本地分区按 ≥60s 轮次更新, 90% 完整度启发式会让
       详情分时图停在上一增量轮, 与行情列表的节奏脱节
@@ -942,7 +987,7 @@ def get_minute(
         else:
             trade_date = today
     if trade_date is None:
-        # 本地无任何分钟K，尝试从 TickFlow 拉取当天
+        # 本地无任何分钟K,尝试从 TickFlow 拉取当天
         trade_date = cn_today()
         df = kline_sync.fetch_minute_single(symbol, trade_date, asset_type=asset_type)
         price_limit = _get_price_limit_info(
@@ -980,7 +1025,7 @@ def get_minute(
 
     df = repo.get_minute(symbol, trade_date, asset_type=asset_type)
 
-    # 完整交易日应有 240 条分钟K；如果是今天(盘中)，期望条数按已交易分钟估算
+    # 完整交易日应有 240 条分钟K;如果是今天(盘中),期望条数按已交易分钟估算
     expected = 240
     today = cn_today()
     if trade_date == today:
@@ -1062,10 +1107,14 @@ async def sync_minute(request: Request):
     """
     import asyncio
 
-    from app.services.pipeline_jobs import JobCancelledError, job_store, release_run_slot, try_acquire_run_slot
     from app.api.data import invalidate_storage_cache
+    from app.services.pipeline_jobs import (
+        JobCancelledError,
+        job_store,
+        release_run_slot,
+        try_acquire_run_slot,
+    )
     from app.services.preferences import get_minute_sync_days
-    from app.tickflow.capabilities import Cap
     from app.tickflow.pools import get_pool
 
     repo = request.app.state.repo
@@ -1077,10 +1126,8 @@ async def sync_minute(request: Request):
     # 可选 body: { "days": int, "extend": bool }
     # days: 拉取天数; extend: 向前扩展模式 (从最早数据往前补)
     body = {}
-    try:
+    with contextlib.suppress(Exception):
         body = await request.json()
-    except Exception:  # noqa: BLE001
-        pass
     override_days = body.get("days")
     extend_flag = body.get("extend")
 
@@ -1102,20 +1149,20 @@ async def sync_minute(request: Request):
             job_store.start(job_id)
             progress("sync_minute", 5, "解析标的池…")
             universe = sorted(set(get_pool("watchlist")) | set(get_pool("CN_Equity_A")))
-            # 补充 instruments 全量标的，覆盖北交所、新股等
+            # 补充 instruments 全量标的,覆盖北交所、新股等
             inst_path = repo.store.data_dir / "instruments" / "instruments.parquet"
             if inst_path.exists():
                 try:
                     import polars as pl
                     inst = pl.read_parquet(inst_path, columns=["symbol"])
                     universe = sorted(set(universe) | set(inst["symbol"].to_list()))
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
             index_set = repo.get_index_symbol_set()
             universe = [s for s in universe if s not in index_set]
             from app.services.index_const import CORE_INDEX_SYMBOLS
             index_symbols = sorted(index_set & set(CORE_INDEX_SYMBOLS)) or list(CORE_INDEX_SYMBOLS)
-            progress("sync_minute", 10, f"股票池 {len(universe)} 只，核心指数 {len(index_symbols)} 只")
+            progress("sync_minute", 10, f"股票池 {len(universe)} 只,核心指数 {len(index_symbols)} 只")
 
             days = override_days if override_days else get_minute_sync_days()
             # extend=1 → 向前扩展; days>=365 也自动向前扩展
@@ -1153,13 +1200,13 @@ async def sync_minute(request: Request):
         except JobCancelledError:
             # 已由 terminate() 标记失败, 拉取线程在分块回调处自行退出
             invalidate_storage_cache()
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             job_store.fail(job_id, str(e))
             invalidate_storage_cache()
         finally:
             release_run_slot(job_id)
 
-    asyncio.create_task(task())
+    _start_background_task(task())
     return {"status": "started", "job_id": job_id}
 
 
@@ -1213,8 +1260,8 @@ async def sync_minute_single(request: Request, body: dict):
 def _czsc_daily_analysis_window(repo, symbol: str, daily_days: int) -> tuple[str, datetime, datetime]:
     """返回当前 CZSC 日线窗口实际覆盖的起止时刻。
 
-    起点取本地日线在同一 ``daily_days`` 窗口内的首根真实交易日，而不是用
-    自然日估算，也不是全库最早分钟数据。这让原生分钟同步与日线主图对齐。
+    起点取本地日线在同一 ``daily_days`` 窗口内的首根真实交易日,而不是用
+    自然日估算,也不是全库最早分钟数据。这让原生分钟同步与日线主图对齐。
     """
     asset_type = repo.resolve_asset_type(symbol)
     end_date = cn_today()
@@ -1226,10 +1273,10 @@ def _czsc_daily_analysis_window(repo, symbol: str, daily_days: int) -> tuple[str
         columns=["date"],
     )
     if frame.is_empty() or "date" not in frame.columns:
-        raise HTTPException(status_code=404, detail="本地无足够日K数据，请先同步日K")
+        raise HTTPException(status_code=404, detail="本地无足够日K数据,请先同步日K")
     dates = sorted(value for value in frame["date"].drop_nulls().to_list() if isinstance(value, date))
     if not dates:
-        raise HTTPException(status_code=404, detail="本地日K缺少有效日期，无法确定分钟同步范围")
+        raise HTTPException(status_code=404, detail="本地日K缺少有效日期,无法确定分钟同步范围")
     return (
         asset_type,
         datetime.combine(dates[0], time.min),
@@ -1241,13 +1288,18 @@ def _czsc_daily_analysis_window(repo, symbol: str, daily_days: int) -> tuple[str
 async def sync_czsc_minutes(request: Request, body: dict):
     """异步同步单股 CZSC 所需的原生 15m / 30m / 60m K。
 
-    请求范围严格对齐当前日线分析窗口；不写入 ``kline_minute``，不隐式执行
-    CZSC 分析，也不把 1 分钟 K 聚合后伪装成供应商原生周期。
+    请求范围严格对齐当前日线分析窗口;不写入 ``kline_minute``,不隐式执行
+    CZSC 分析,也不把 1 分钟 K 聚合后伪装成供应商原生周期。
     """
     import asyncio
 
     from app.api.data import invalidate_storage_cache
-    from app.services.pipeline_jobs import JobCancelledError, job_store, release_run_slot, try_acquire_run_slot
+    from app.services.pipeline_jobs import (
+        JobCancelledError,
+        job_store,
+        release_run_slot,
+        try_acquire_run_slot,
+    )
 
     symbol = body.get("symbol", "").strip()
     if not symbol:
@@ -1268,7 +1320,7 @@ async def sync_czsc_minutes(request: Request, body: dict):
 
     async def task() -> None:
         if not try_acquire_run_slot(job_id):
-            job_store.fail(job_id, "已有数据任务在运行(或上一次任务卡死未结束)，请稍后再试")
+            job_store.fail(job_id, "已有数据任务在运行(或上一次任务卡死未结束),请稍后再试")
             return
         loop = asyncio.get_event_loop()
         frequencies = ("15m", "30m", "60m")
@@ -1279,7 +1331,7 @@ async def sync_czsc_minutes(request: Request, body: dict):
                 job_id,
                 "sync_czsc_minute",
                 3,
-                f"{symbol}：按日线窗口 {start_time.date()} ~ {end_time.date()} 同步原生分钟K…",
+                f"{symbol}:按日线窗口 {start_time.date()} ~ {end_time.date()} 同步原生分钟K…",
             )
 
             def _on_chunk(freq: str, done: int, total: int, label: str) -> None:
@@ -1288,7 +1340,7 @@ async def sync_czsc_minutes(request: Request, body: dict):
                     job_id,
                     "sync_czsc_minute",
                     3 + int(completed * 92),
-                    f"{symbol}：{freq} 原生K {done}/{total} 段 [{label}]",
+                    f"{symbol}:{freq} 原生K {done}/{total} 段 [{label}]",
                 )
 
             def _run() -> dict[str, int]:
@@ -1304,7 +1356,7 @@ async def sync_czsc_minutes(request: Request, body: dict):
 
             rows_by_freq = await loop.run_in_executor(_long_task_executor, _run)
             total_rows = sum(rows_by_freq.values())
-            job_store.progress(job_id, "done", 100, f"{symbol}：CZSC 原生分钟K同步完成，共 {total_rows} 行")
+            job_store.progress(job_id, "done", 100, f"{symbol}:CZSC 原生分钟K同步完成,共 {total_rows} 行")
             job_store.succeed(job_id, {
                 "symbol": symbol,
                 "asset_type": asset_type,
@@ -1316,14 +1368,14 @@ async def sync_czsc_minutes(request: Request, body: dict):
             invalidate_storage_cache()
         except JobCancelledError:
             invalidate_storage_cache()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.exception("CZSC native minute sync failed: symbol=%s", symbol)
             job_store.fail(job_id, str(exc))
             invalidate_storage_cache()
         finally:
             release_run_slot(job_id)
 
-    asyncio.create_task(task())
+    _start_background_task(task())
     return {
         "status": "started",
         "job_id": job_id,
@@ -1398,9 +1450,14 @@ async def extend_history(request: Request):
         if not capset.has(Cap.KLINE_DAILY_BATCH):
             raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
 
-        from app.services.extend_history import run_extend_history
-        from app.services.pipeline_jobs import JobCancelledError, job_store, release_run_slot, try_acquire_run_slot
         from app.api.data import invalidate_storage_cache
+        from app.services.extend_history import run_extend_history
+        from app.services.pipeline_jobs import (
+            JobCancelledError,
+            job_store,
+            release_run_slot,
+            try_acquire_run_slot,
+        )
 
         job_id, is_new = job_store.create()
         if not is_new:
@@ -1438,15 +1495,13 @@ async def extend_history(request: Request):
             finally:
                 release_run_slot(job_id)
 
-        asyncio.create_task(task())
+        _start_background_task(task())
         return {"status": "started", "job_id": job_id}
     except HTTPException:
         raise
     except Exception as e:
         logger.error("extend_history error: %s\n%s", e, _tb.format_exc())
         raise HTTPException(status_code=500, detail=str(e)) from e
-
-
 @router.post("/repair_daily")
 async def repair_daily(request: Request):
     """修正 / 补全日K数据 — 从指定起始日期重拉到今天。
@@ -1467,8 +1522,8 @@ async def repair_daily(request: Request):
             raise HTTPException(status_code=400, detail="start_date 必填 (YYYY-MM-DD)")
         try:
             start_date = _date.fromisoformat(str(raw))
-        except ValueError:
-            raise HTTPException(status_code=400, detail="start_date 格式错误 (应为 YYYY-MM-DD)")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="start_date 格式错误 (应为 YYYY-MM-DD)") from exc
 
         if start_date > _date.today():
             raise HTTPException(status_code=400, detail="起始日期不能晚于今天")
@@ -1480,9 +1535,14 @@ async def repair_daily(request: Request):
         if not capset.has(Cap.KLINE_DAILY_BATCH):
             raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
 
-        from app.services.repair_daily import run_repair_daily
-        from app.services.pipeline_jobs import JobCancelledError, job_store, release_run_slot, try_acquire_run_slot
         from app.api.data import invalidate_storage_cache
+        from app.services.pipeline_jobs import (
+            JobCancelledError,
+            job_store,
+            release_run_slot,
+            try_acquire_run_slot,
+        )
+        from app.services.repair_daily import run_repair_daily
 
         job_id, is_new = job_store.create()
         if not is_new:
@@ -1525,7 +1585,7 @@ async def repair_daily(request: Request):
             finally:
                 release_run_slot(job_id)
 
-        asyncio.create_task(task())
+        _start_background_task(task())
         return {"status": "started", "job_id": job_id}
     except HTTPException:
         raise
@@ -1544,8 +1604,13 @@ async def rebuild_enriched(request: Request):
     try:
         repo = request.app.state.repo
 
-        from app.services.pipeline_jobs import JobCancelledError, job_store, release_run_slot, try_acquire_run_slot
         from app.api.data import invalidate_storage_cache
+        from app.services.pipeline_jobs import (
+            JobCancelledError,
+            job_store,
+            release_run_slot,
+            try_acquire_run_slot,
+        )
 
         job_id, is_new = job_store.create()
         if not is_new:
@@ -1586,13 +1651,11 @@ async def rebuild_enriched(request: Request):
                 for view_name, glob in [
                     ("kline_enriched", f"{d}/kline_daily_enriched/**/*.parquet"),
                 ]:
-                    try:
+                    with contextlib.suppress(Exception):
                         repo.db.execute(
                             f"CREATE OR REPLACE VIEW {view_name} AS "
                             f"SELECT * FROM read_parquet('{glob}', union_by_name=true)"
                         )
-                    except Exception:
-                        pass
 
                 progress("rebuild_enriched", 100, f"完成,覆盖 {enriched_days} 天")
                 job_store.succeed(job_id, {
@@ -1610,14 +1673,9 @@ async def rebuild_enriched(request: Request):
             finally:
                 release_run_slot(job_id)
 
-        asyncio.create_task(task())
+        _start_background_task(task())
         return {"status": "started", "job_id": job_id}
     except Exception as e:
         import traceback as _tb
         logger.error("rebuild_enriched error: %s\n%s", e, _tb.format_exc())
         raise HTTPException(status_code=500, detail=str(e)) from e
-
-
-# 长时间任务专用线程池（隔离于 FastAPI 默认线程池，防止阻塞请求处理）
-import concurrent.futures as _cf
-_long_task_executor = _cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="long-task")
