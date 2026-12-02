@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import { Settings2, TrendingDown, RadioTower } from 'lucide-react'
 import { motion } from 'framer-motion'
 import { storage } from '@/lib/storage'
@@ -71,6 +72,30 @@ const BADGE_CLS_MAP: Record<string, string> = {
   composite: 'bg-teal-500/10 text-teal-400 border-teal-500/30',
 }
 
+function formatElapsed(ms: number): string {
+  if (ms < 1000) return `${Math.max(1, Math.round(ms))} ms`
+  const seconds = Math.floor(ms / 1000)
+  if (seconds < 60) return `${(ms / 1000).toFixed(1)} 秒`
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `${minutes} 分 ${seconds % 60} 秒`
+  return `${Math.floor(minutes / 60)} 时 ${minutes % 60} 分 ${seconds % 60} 秒`
+}
+
+function ElapsedTimer({ startedAt }: { startedAt: number }) {
+  const [elapsedMs, setElapsedMs] = useState(0)
+  useEffect(() => {
+    const update = () => setElapsedMs(performance.now() - startedAt)
+    update()
+    const timer = window.setInterval(update, 1000)
+    return () => window.clearInterval(timer)
+  }, [startedAt])
+  return (
+    <span className="font-mono tabular-nums text-muted whitespace-nowrap">
+      计算中 · {formatElapsed(Math.max(0, elapsedMs))}
+    </span>
+  )
+}
+
 // ===== 策略卡片 =====
 
 interface StrategyCardProps {
@@ -84,6 +109,8 @@ interface StrategyCardProps {
   /** 今日已失效数 (曾命中 - 当前命中) */
   expiredCount?: number
   loading: boolean
+  loadingStartedAt?: number | null
+  elapsedMs?: number
   cardSize: CardSize
   onRun: () => void
   disabled: boolean
@@ -98,7 +125,7 @@ interface StrategyCardProps {
 
 export function StrategyCard({
   name, description, source, active, count, expiredCount,
-  loading, cardSize,
+  loading, loadingStartedAt, elapsedMs, cardSize,
   onRun, disabled, onSettings, monitored, onToggleMonitor, timeframeBadge,
 }: StrategyCardProps) {
   const cs = CARD_STYLES[cardSize]
@@ -110,6 +137,10 @@ export function StrategyCard({
     : 'bg-gradient-to-r from-amber-400 to-orange-500 bg-clip-text text-transparent'
   const srcLabel = cardSize === 'mini' ? (SRC_MAP[source ?? ''] ?? '内') : (SRC_MAP[source ?? ''] ?? '内置')
   const badgeCls = BADGE_CLS_MAP[source ?? 'builtin'] ?? BADGE_CLS_MAP.builtin
+  const duration = elapsedMs != null && elapsedMs > 0 ? formatElapsed(elapsedMs) : null
+  const loadingText = loadingStartedAt != null
+    ? <ElapsedTimer startedAt={loadingStartedAt} />
+    : '计算中…'
 
   // 失效数 > 0 时显示
   const hasExpired = expiredCount != null && expiredCount > 0
@@ -141,6 +172,9 @@ export function StrategyCard({
                   <span className={`text-sm font-mono font-bold tabular-nums ${countCls}`}>{count}</span>
                   <span className="text-[10px] text-muted">只</span>
                 </div>
+                {duration && (
+                  <span className="text-[10px] text-muted whitespace-nowrap" title="本次计算耗时">· {duration}</span>
+                )}
                 {hasExpired && (
                   <div className="flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-red-500/8 border border-red-500/15">
                     <TrendingDown className="h-2.5 w-2.5 text-red-400" />
@@ -149,7 +183,7 @@ export function StrategyCard({
                 )}
               </div>
             )}
-            {loading && <div className="mt-1 h-4 w-10 rounded bg-elevated animate-pulse" />}
+            {loading && <div className="mt-1 text-[10px]">{loadingText}</div>}
           </button>
           <button onClick={(e) => { e.stopPropagation(); onSettings() }}
             className="absolute top-1.5 right-1.5 p-0.5 rounded hover:bg-elevated transition-colors cursor-pointer" title="策略设置">
@@ -176,7 +210,10 @@ export function StrategyCard({
               {count != null && !loading && (
                 <span className={`text-xs font-mono font-bold tabular-nums shrink-0 ${countCls}`}>{count}</span>
               )}
-              {loading && <span className="w-5 h-3 rounded bg-elevated animate-pulse shrink-0" />}
+              {count != null && !loading && duration && (
+                <span className="text-[10px] text-muted whitespace-nowrap shrink-0" title="本次计算耗时">· {duration}</span>
+              )}
+              {loading && <span className="text-[10px] shrink-0">{loadingText}</span>}
             </div>
             <div className="flex items-center gap-1.5 mt-0.5">
               {description && (
@@ -209,10 +246,13 @@ export function StrategyCard({
             {count != null && !loading && (
               <span className={`text-xs font-mono font-bold tabular-nums ${countCls}`}>{count}</span>
             )}
+            {count != null && !loading && duration && (
+              <span className="text-[9px] text-muted whitespace-nowrap" title="本次计算耗时">· {duration}</span>
+            )}
             {hasExpired && (
               <span className="text-[9px] font-mono text-red-400/70">{'-' + expiredCount}</span>
             )}
-            {loading && <span className="w-4 h-2.5 rounded bg-elevated animate-pulse" />}
+            {loading && <span className="text-[9px]">{loadingText}</span>}
           </button>
           {onToggleMonitor && (
             <button onClick={(e) => { e.stopPropagation(); onToggleMonitor() }}

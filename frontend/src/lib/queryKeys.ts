@@ -26,6 +26,7 @@ export const QK = {
 
   // Watchlist
   watchlist:            ['watchlist'] as const,
+  wyckoffWatchlist:     ['wyckoff-watchlist'] as const,
   watchlistGroups:      ['watchlist-groups'] as const,
   watchlistQuotes:      ['watchlist-quotes'] as const,
   watchlistEnriched:    (ext?: string) => ['watchlist-enriched', ext] as const,
@@ -50,6 +51,9 @@ export const QK = {
   screenerCachedResult: (strategyId: string, asOf?: string, ext?: string) => ['screener-cached', 'strategy', strategyId, asOf ?? '', ext ?? ''] as const,
   screenerCached:       (asOf?: string, ext?: string) => ['screener-cached', 'all', asOf ?? '', ext ?? ''] as const,
   screenerKlineBatch:   (symbols: string) => ['screener-kline-batch', symbols] as const,
+  wyckoffCharts:        ['wyckoff-chart'] as const,
+  wyckoffChart:         (symbol: string) => ['wyckoff-chart', symbol] as const,
+  wyckoffTimeline:      (symbol: string, asOf: string, historyStart?: string) => ['wyckoff-chart', symbol, 'timeline', asOf, historyStart ?? ''] as const,
   marketSnapshot:       ['market-snapshot'] as const,
   limitLadder:          (asOf?: string) => ['limit-ladder', asOf] as const,
 

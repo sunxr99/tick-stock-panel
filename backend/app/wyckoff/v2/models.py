@@ -49,6 +49,9 @@ class WyckoffEvent:
     reason: str = ""
     metrics: dict[str, float] = field(default_factory=dict)
     research: dict[str, Any] = field(default_factory=dict)
+    test_candidate_at: str | None = None
+    tested_at: str | None = None
+    range_diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -67,15 +70,29 @@ class EntrySignal:
 
 
 @dataclass(frozen=True)
+class WyckoffStateTransition:
+    event_id: str
+    range_id: str
+    state: str
+    at: str
+    kind: str = "event"
+    parent_event_id: str | None = None
+    cause: str | None = None
+
+
+@dataclass(frozen=True)
 class WyckoffV2Analysis:
     symbol: str
     events: tuple[WyckoffEvent, ...]
     entries: tuple[EntrySignal, ...]
     diagnostics: dict[str, Any]
+    state_transitions: tuple[WyckoffStateTransition, ...] = ()
 
     @staticmethod
     def _event_payload(event: WyckoffEvent) -> dict[str, Any]:
         payload = asdict(event)
+        if not payload["range_diagnostics"]:
+            del payload["range_diagnostics"]
         snapshot = payload["range_snapshot"]
         for field_name in ("selected_window", "boundary_source", "inside_ratio", "drift_width_ratio", "slope_width_ratio"):
             if snapshot[field_name] is None:
@@ -83,11 +100,12 @@ class WyckoffV2Analysis:
         return payload
 
     def latest_payload(self, as_of: str) -> dict[str, Any]:
-        """Return events detected or confirmed, and entries generated, on this bar."""
+        """Return new observations/confirmations and entries on this closed bar."""
         today_entries = [entry for entry in self.entries if entry.occurred_at == as_of]
         today_events = [
             event for event in self.events
-            if event.detected_at == as_of or event.confirmed_at == as_of
+            if as_of in (event.detected_at, event.test_candidate_at, event.tested_at,
+                         event.confirmed_at, event.invalidated_at)
         ]
         active = next(
             (

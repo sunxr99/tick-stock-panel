@@ -16,6 +16,7 @@ from app.wyckoff.v2.range_engine import (
     scan_adaptive_ranges,
     select_adaptive_range,
 )
+from app.wyckoff.v2.replay_archive import RangeScanArchive
 
 
 def _recent_platform() -> pd.DataFrame:
@@ -48,6 +49,66 @@ def test_adaptive_finds_recent_platform_without_changing_default_fixed_mode() ->
     assert analyze_wyckoff_v2("000001.SZ", frame).diagnostics == analyze_wyckoff_v2(
         "000001.SZ", frame, WyckoffV2Config(range_detection_mode="fixed"),
     ).diagnostics
+
+
+def test_range_archive_reuses_rolling_history_with_identical_events(tmp_path) -> None:
+    cfg = WyckoffV2Config(range_detection_mode="adaptive")
+    frame = _recent_platform()
+    continuation_close = 11.0 + 0.35 * np.sin(np.linspace(0, 8 * np.pi, 100))
+    continuation = pd.DataFrame({
+        "date": pd.bdate_range(frame["date"].iloc[-1] + pd.offsets.BDay(1), periods=100),
+        "open": continuation_close - 0.05,
+        "high": continuation_close + 0.30,
+        "low": continuation_close - 0.30,
+        "close": continuation_close,
+        "volume": np.full(100, 1_000.0),
+    })
+    frame = pd.concat((frame, continuation), ignore_index=True)
+    first_archive = RangeScanArchive(tmp_path, "000001.SZ", cfg)
+    analyze_wyckoff_v2("000001.SZ", frame, cfg, range_archive=first_archive)
+    first_archive.flush()
+
+    last = frame.iloc[[-1]].copy()
+    last["date"] = last["date"] + pd.offsets.BDay(1)
+    last["close"] = 11.2
+    last["open"] = 11.15
+    last["high"] = 11.5
+    last["low"] = 10.9
+    next_frame = pd.concat((frame.iloc[1:], last), ignore_index=True)
+    archive = RangeScanArchive(tmp_path, "000001.SZ", cfg)
+    cached = analyze_wyckoff_v2("000001.SZ", next_frame, cfg, range_archive=archive)
+    fresh = analyze_wyckoff_v2("000001.SZ", next_frame, cfg)
+    assert archive.hits > 0
+    assert cached == fresh
+    archive.flush()
+
+    revised = next_frame.copy()
+    revised.loc[70, "low"] -= 0.25
+    revised_archive = RangeScanArchive(tmp_path, "000001.SZ", cfg)
+    revised_result = analyze_wyckoff_v2("000001.SZ", revised, cfg, range_archive=revised_archive)
+    assert revised_result == analyze_wyckoff_v2("000001.SZ", revised, cfg)
+    assert revised_archive.misses > 1
+
+
+def test_range_archive_invalidates_changed_config_and_corrupt_file(tmp_path) -> None:
+    frame = _recent_platform()
+    cfg = WyckoffV2Config(range_detection_mode="adaptive")
+    archive = RangeScanArchive(tmp_path, "000001.SZ", cfg)
+    analyze_wyckoff_v2("000001.SZ", frame, cfg, range_archive=archive)
+    archive.flush()
+
+    changed_cfg = replace(cfg, adaptive_min_quality=0.72)
+    changed = RangeScanArchive(tmp_path, "000001.SZ", changed_cfg)
+    changed_result = analyze_wyckoff_v2("000001.SZ", frame, changed_cfg, range_archive=changed)
+    assert changed_result == analyze_wyckoff_v2("000001.SZ", frame, changed_cfg)
+    assert changed.hits == 0
+
+    archive.path.write_bytes(b"invalid gzip archive")
+    corrupt = RangeScanArchive(tmp_path, "000001.SZ", cfg)
+    assert analyze_wyckoff_v2("000001.SZ", frame, cfg, range_archive=corrupt) == analyze_wyckoff_v2(
+        "000001.SZ", frame, cfg,
+    )
+    assert corrupt.hits == 0
 
 
 def test_quality_band_selects_shortest_qualified_window() -> None:

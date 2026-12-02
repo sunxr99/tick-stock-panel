@@ -17,6 +17,7 @@ import pandas as pd
 from app.wyckoff.v2.config import WyckoffV2Config
 from app.wyckoff.v2.engine import analyze_wyckoff_v2
 from app.wyckoff.v2.features import prepare_ohlcv
+from app.wyckoff.v2.range_diagnostics import distance_band
 
 DEFAULT_HORIZONS = (1, 3, 5, 10, 20)
 
@@ -25,6 +26,8 @@ DEFAULT_HORIZONS = (1, 3, 5, 10, 20)
 EXPERIMENT_VARIANTS: dict[str, tuple[str, ...]] = {
     "SPRING_BASE": ("spring_aggressive",),
     "SPRING_TEST_VALID": ("spring_standard",),
+    "SPRING_TEST_REBOUND": ("spring_test_confirmed",),
+    "SPRING_DIRECT_CONFIRM": ("spring_direct_confirmed",),
     "SPRING_CONFIRM_BASE": ("spring_conservative",),
     "SPRING_CONFIRM_ATR": ("spring_confirm_atr",),
     "SPRING_CONFIRM_CLV": ("spring_confirm_clv",),
@@ -195,8 +198,14 @@ def run_event_backtest_frames(
     symbols_requested = 0
     funnel: dict[str, int] = {}
     rejection_reasons: dict[str, int] = {}
+    lps_negative_checks: list[dict[str, object]] = []
+    spring_test_checks: list[dict[str, object]] = []
     spring_profiles: dict[str, list[dict[str, object]]] = {}
     regime_grouped: dict[str, dict[str, dict[int, list[dict[str, object]]]]] = {}
+    multi_range_counts: dict[str, dict[str, int]] = {}
+    multi_range_events = {"sos": 0, "sos_with_overhead": 0, "spring": 0}
+    multi_range_cohorts: dict[str, dict[str, int]] = {}
+    multi_range_outcomes: dict[str, dict[str, dict[int, list[dict[str, object]]]]] = {}
 
     if experiment_variants is not None:
         unknown = sorted(set(experiment_variants) - set(EXPERIMENT_VARIANTS))
@@ -210,7 +219,7 @@ def run_event_backtest_frames(
     for symbol, source in sources:
         symbols_requested += 1
         try:
-            frame = prepare_ohlcv(source)
+            frame = prepare_ohlcv(source, include_limit_data=cfg.lps_negative_filter_enabled or cfg.spring_test_negative_filter_enabled)
             analysis = analyze_wyckoff_v2(symbol, frame, cfg, full_replay=True)
         except (KeyError, TypeError, ValueError) as exc:
             skipped_symbols[str(symbol)] = str(exc)
@@ -228,7 +237,17 @@ def run_event_backtest_frames(
             funnel[key] = funnel.get(key, 0) + int(value)
         for key, value in analysis.diagnostics.get("rejection_reasons", {}).items():
             rejection_reasons[key] = rejection_reasons.get(key, 0) + int(value)
+        lps_negative_checks.extend(
+            check for check in analysis.diagnostics.get("lps_negative_checks", [])
+            if (entry_start is None or check["date"] >= str(entry_start))
+            and (entry_end is None or check["date"] <= str(entry_end))
+        )
         events_per_symbol.append(len(analysis.events))
+        spring_test_checks.extend(
+            {"symbol": symbol, **check} for check in analysis.diagnostics.get("spring_test_checks", [])
+            if (entry_start is None or check["date"] >= str(entry_start))
+            and (entry_end is None or check["date"] <= str(entry_end))
+        )
         for event_type, range_id in {(event.event_type, event.range_id) for event in analysis.events}:
             dates = sorted(pd.Timestamp(event.detected_at) for event in analysis.events if event.event_type == event_type and event.range_id == range_id)
             for previous, current in pairwise(dates):
@@ -236,6 +255,40 @@ def run_event_backtest_frames(
                 for window in repeats:
                     repeats[window] += int(delta <= window)
         indexes = {str(pd.Timestamp(value).date()): index for index, value in enumerate(frame["date"])}
+        for name, counts in analysis.diagnostics.get("multi_range_statistics", {}).items():
+            target = multi_range_counts.setdefault(name, {})
+            for key, count in counts.items():
+                target[key] = target.get(key, 0) + count
+        for event in analysis.events:
+            evidence = event.range_diagnostics
+            if not evidence or (entry_start and event.detected_at < str(entry_start)) or (entry_end and event.detected_at > str(entry_end)):
+                continue
+            index = indexes.get(event.detected_at)
+            if index is None:
+                continue
+            if event.event_type == "SOS":
+                multi_range_events["sos"] += 1
+                distance = evidence["sos"]["overhead_distance_atr"]
+                multi_range_events["sos_with_overhead"] += int(distance is not None)
+                groups = {"sos_overhead": distance_band(distance) if distance is not None else "no_overhead"}
+            elif event.event_type.startswith("SPRING_"):
+                multi_range_events["spring"] += 1
+                others = [item["support_distance_atr"] for item in evidence["ranges"] if not item["is_primary"]]
+                groups = {
+                    "spring_support_difference": distance_band(max(others)) if others else "primary_only",
+                    "spring_recovery": evidence["spring"]["context"],
+                }
+            else:
+                continue
+            for family, group in groups.items():
+                counts = multi_range_cohorts.setdefault(family, {})
+                counts[group] = counts.get(group, 0) + 1
+                bucket = multi_range_outcomes.setdefault(family, {}).setdefault(group, {})
+                for horizon in normalized_horizons:
+                    outcome = _outcome(frame, index, horizon, event.invalidation)
+                    if outcome is not None:
+                        outcome.update(symbol=symbol, range_id=event.range_id)
+                        bucket.setdefault(horizon, []).append(outcome)
         for entry in analysis.entries:
             if entries is not None and entry.entry_type not in entries:
                 continue
@@ -278,6 +331,7 @@ def run_event_backtest_frames(
                     "creek": snapshot.creek if snapshot else None,
                     "invalid_price": entry.invalidation,
                     "research": entry.research,
+                    "range_diagnostics": source_event.range_diagnostics if source_event else {},
                     "outcomes": outcomes,
                 })
 
@@ -308,7 +362,7 @@ def run_event_backtest_frames(
                 for entry_type, horizons_map in grouped.items()
             },
         }
-    return {
+    report = {
         "mode": "research_only",
         "affects_formal_selection": False,
         "execution": {
@@ -364,6 +418,28 @@ def run_event_backtest_frames(
         },
         "config": asdict(cfg),
     }
+    if cfg.lps_negative_filter_enabled:
+        report["lps_negative_checks"] = lps_negative_checks
+    if cfg.range_detection_mode == "adaptive":
+        primary_counts = multi_range_counts.get("primary_windows", {})
+        total = sum(primary_counts.values())
+        report["multi_range"] = {
+            "primary_window_scope": "all_replayed_qualified_days",
+            "event_scope": "detection_dates_within_requested_period",
+            "outcome_timing": "detection_date_next_open_to_t_plus_n_close",
+            "counts": multi_range_counts,
+            "primary_window_proportions": {key: value / total for key, value in primary_counts.items()} if total else {},
+            "events": multi_range_events,
+            "cohort_counts": multi_range_cohorts,
+            "sos_overhead_rate": multi_range_events["sos_with_overhead"] / multi_range_events["sos"] if multi_range_events["sos"] else None,
+            "outcomes": {
+                family: {group: {str(horizon): _summarize_outcomes(horizons_map.get(horizon, [])) for horizon in normalized_horizons}
+                         for group, horizons_map in groups.items()}
+                for family, groups in multi_range_outcomes.items()
+            },
+        }
+    report["spring_test_checks"] = spring_test_checks
+    return report
 
 
 def run_event_backtest(

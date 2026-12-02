@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-WYCKOFF_SELECTION_VERSION = "l1_v2_union_v1"
+WYCKOFF_SELECTION_VERSION = "l1_v2_union_spring_supply_tests_v4_same_range_events"
 
 
 @dataclass

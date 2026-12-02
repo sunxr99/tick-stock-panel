@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
@@ -15,12 +15,13 @@ router = APIRouter(prefix="/api/wyckoff/v2/backtest", tags=["wyckoff-v2-research
 class RunRequest(BaseModel):
     start_date: date
     end_date: date
-    entries: list[str] = Field(default_factory=lambda: ["spring_aggressive", "spring_standard", "spring_conservative", "lps_classic_standard", "lps_shallow_standard"])
+    entries: list[str] = Field(default_factory=lambda: ["spring_aggressive", "spring_standard", "spring_conservative", "spring_test_confirmed", "spring_direct_confirmed", "lps_classic_standard", "lps_shallow_standard"])
     experiment_variants: list[str] = Field(default_factory=list)
     universe: Literal["all"] = "all"
     benchmark: Literal["all_a", "000300.SH", "none"] = "all_a"
     horizons: list[int] = Field(default_factory=lambda: [1, 3, 5, 10, 20])
     force_recompute: bool = False
+    v2_config: dict[str, Any] = Field(default_factory=dict)
 
 
 def _service(request: Request):
@@ -38,7 +39,10 @@ def _run_or_404(request: Request, run_id: str):
 def run(payload: RunRequest, request: Request):
     if payload.start_date > payload.end_date:
         raise HTTPException(status_code=422, detail="start_date must not be after end_date")
-    result = _service(request).start(payload.model_dump(mode="json"), force_recompute=payload.force_recompute)
+    try:
+        result = _service(request).start(payload.model_dump(mode="json"), force_recompute=payload.force_recompute)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"run_id": result["run_id"], "status": result["status"], "reused": result["reused"]}
 
 

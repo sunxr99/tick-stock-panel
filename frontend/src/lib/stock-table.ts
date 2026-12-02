@@ -6,14 +6,19 @@
  */
 import type { ColumnConfig } from '@/lib/list-columns'
 import type { MinuteKlineRow } from '@/lib/api'
+import { wyckoffSignals } from '@/lib/wyckoffSignals'
 
 // ===== 信号 =====
 
 export type SignalType = 'bull' | 'bear' | 'neutral'
+export type WyckoffSignalKind = 'Spring' | 'Test' | 'SOS' | 'LPS'
 
 export interface Signal {
   label: string
   type: SignalType
+  key?: string
+  title?: string
+  wyckoff?: { kind: WyckoffSignalKind; observation: boolean }
 }
 
 /** 信号字段定义：[行字段名, 展示标签, 信号类型] */
@@ -34,19 +39,6 @@ export const SIGNAL_FIELDS: [string, string, SignalType][] = [
   ['signal_boll_breakdown_lower', '布林下破', 'bear'],
 ]
 
-const WYCKOFF_SIGNAL_LABELS: Record<string, Signal> = {
-  // A same-bar Spring recovery has no subsequent supply Test.  Keep it
-  // visible for early research, but do not present it as a confirmed buy.
-  spring_aggressive: { label: 'Wyckoff Spring · 预警（未确认）', type: 'neutral' },
-  spring_standard: { label: 'Wyckoff Spring Test · 标准介入', type: 'bull' },
-  spring_conservative: { label: 'Wyckoff Spring · 保守确认', type: 'bull' },
-  lps_standard: { label: 'Wyckoff LPS · 标准介入', type: 'bull' },
-  sos: { label: '旧 Wyckoff SOS · 观察', type: 'neutral' },
-  spring: { label: '旧 Wyckoff Spring · 观察', type: 'neutral' },
-  lps: { label: '旧 Wyckoff LPS · 观察', type: 'neutral' },
-  evr: { label: '旧 Wyckoff EVR · 观察', type: 'neutral' },
-}
-
 const CZSC_BUY_POINT_LABELS: Record<string, Signal> = {
   一买: { label: 'CZSC · B1', type: 'bull' },
   二买: { label: 'CZSC · B2', type: 'bull' },
@@ -58,36 +50,52 @@ export function getSignals(r: Record<string, any>): Signal[] {
   const builtin = SIGNAL_FIELDS
     .filter(([key]) => r[key])
     .map(([, label, type]) => ({ label, type }))
-  // wyckoff_signals holds V2 entries; event badges below separately show
-  // today's candidate/confirmation state. Legacy L4 observations stay apart.
-  const rawWyckoff = Array.isArray(r.wyckoff_signals)
-    ? r.wyckoff_signals
-    : r.wyckoff_trigger ? [r.wyckoff_trigger] : []
-  const wyckoff = [...new Set(rawWyckoff.map((item: unknown) => String(item).toLowerCase()))]
-    .map(trigger => WYCKOFF_SIGNAL_LABELS[trigger])
-    .filter((signal): signal is Signal => !!signal)
-  const v2Events = (Array.isArray(r.wyckoff_v2_events) ? r.wyckoff_v2_events : [])
-    .filter((event: any) => event && typeof event.event_type === 'string')
-    .map((event: any): Signal | null => {
-      const eventType = String(event.event_type)
-      if (!['SOS', 'LPS', 'LPS_SHALLOW'].includes(eventType) && !eventType.startsWith('SPRING_')) return null
-      if (['HARD_INVALIDATION', 'TEST_TIMEOUT', 'TEST_REJECTED', 'NO_FOLLOW_THROUGH', 'SOS_FAILED', 'LPS_FAILED'].includes(String(event.state))) return null
-      const confirmed = String(event.state).includes('CONFIRMED') || event.state === 'TEST_VALID'
-      const label = eventType === 'LPS_SHALLOW' ? 'LPS 浅回踩' : eventType.startsWith('SPRING_') ? 'Spring' : eventType
-      return { label: `Wyckoff ${label} · ${confirmed ? '确认' : '候选'}`, type: confirmed ? 'bull' : 'neutral' }
-    })
-    .filter((signal: Signal | null): signal is Signal => signal !== null)
+  const wyckoff = wyckoffSignals(r)
   const czsc = [...new Set(
     (Array.isArray(r.czsc_buy_types) ? r.czsc_buy_types : [])
       .map((item: unknown) => String(item)),
   )]
     .map(pointType => CZSC_BUY_POINT_LABELS[pointType])
     .filter((signal): signal is Signal => !!signal)
-  return [...czsc, ...v2Events, ...wyckoff, ...builtin]
+  return [...czsc, ...wyckoff, ...builtin]
 }
 
-/** 信号类型 → tailwind 颜色类 */
-export function signalCls(type: SignalType): string {
+/** 观察池原始信号与其它股票列表的 Wyckoff 标签使用同一配色。 */
+export function watchlistSignal(label: string): Signal {
+  const kind: WyckoffSignalKind | null = label.startsWith('Spring') ? 'Spring'
+    : label.startsWith('Test') ? 'Test'
+      : label.startsWith('SOS') ? 'SOS'
+        : label.startsWith('LPS') ? 'LPS' : null
+  return { label, type: 'neutral', wyckoff: kind ? { kind, observation: label.includes('观察') } : undefined }
+}
+
+const WYCKOFF_SIGNAL_CLASSES: Record<WyckoffSignalKind, { formal: string; observation: string }> = {
+  Spring: {
+    formal: 'text-sky-700 dark:text-sky-300 bg-sky-500/15',
+    observation: 'text-sky-600 dark:text-sky-400/75 bg-sky-500/5 ring-1 ring-inset ring-sky-500/30',
+  },
+  Test: {
+    formal: 'text-violet-700 dark:text-violet-300 bg-violet-500/15',
+    observation: 'text-violet-600 dark:text-violet-400/75 bg-violet-500/5 ring-1 ring-inset ring-violet-500/30',
+  },
+  SOS: {
+    formal: 'text-rose-700 dark:text-rose-300 bg-rose-500/15',
+    observation: 'text-rose-600 dark:text-rose-400/75 bg-rose-500/5 ring-1 ring-inset ring-rose-500/30',
+  },
+  LPS: {
+    formal: 'text-amber-800 dark:text-amber-300 bg-amber-500/15',
+    observation: 'text-amber-700 dark:text-amber-400/75 bg-amber-500/5 ring-1 ring-inset ring-amber-500/30',
+  },
+}
+
+/** 普通信号保留原语义色；Wyckoff 标签按信号家族与观察阶段着色。 */
+export function signalCls(signal: Signal | SignalType): string {
+  const type = typeof signal === 'string' ? signal : signal.type
+  const wyckoff = typeof signal === 'string' ? undefined : signal.wyckoff
+  if (wyckoff) {
+    const colors = WYCKOFF_SIGNAL_CLASSES[wyckoff.kind]
+    return wyckoff.observation ? colors.observation : colors.formal
+  }
   if (type === 'bull') return 'text-bull bg-bull/10'
   if (type === 'bear') return 'text-bear bg-bear/10'
   return 'text-accent bg-accent/10'

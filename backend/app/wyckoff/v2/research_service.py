@@ -9,7 +9,7 @@ import os
 import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import UTC, date, datetime, timedelta
 from itertools import islice
 from pathlib import Path
@@ -22,7 +22,7 @@ from app.parquet import scan_enriched_parquet
 from app.wyckoff.v2 import WyckoffV2Config, run_event_backtest_frames
 from app.wyckoff.v2.backtest import EXPERIMENT_VARIANTS
 
-ENGINE_VERSION = "v2-p0-range-taxonomy-2"
+ENGINE_VERSION = "v2-preconfirm-supply-test-4"
 SUCCESS = "SUCCESS"
 ACTIVE = frozenset({"QUEUED", "RUNNING"})
 _CSV_COLUMNS = ("symbol", "date", "range_id", "event_id", "entry", "state", "parent_event_id", "support", "creek", "invalid_price")
@@ -116,11 +116,14 @@ class WyckoffV2ResearchService:
             self._update(run_id, status="RUNNING", started_at=_now())
             request = manifest["request"]
             start, end = date.fromisoformat(request["start_date"]), date.fromisoformat(request["end_date"])
-            source = (scan_enriched_parquet(str(self._data_dir / "kline_daily_enriched" / "**" / "*.parquet")).filter(pl.col("date").is_between(start - timedelta(days=220), end + timedelta(days=max(request["horizons"]) + 14))).select(["symbol", "date", "open", "high", "low", "close", "volume"]))
+            source = scan_enriched_parquet(str(self._data_dir / "kline_daily_enriched" / "**" / "*.parquet")).filter(pl.col("date").is_between(start - timedelta(days=220), end + timedelta(days=max(request["horizons"]) + 14)))
+            limit_columns = ("signal_limit_down", "raw_close", "limit_down", "has_price_limit")
+            available = set(source.collect_schema().names())
+            source = source.select(["symbol", "date", "open", "high", "low", "close", "volume", *(column for column in limit_columns if column in available)])
             symbols = source.filter(pl.col("date").is_between(start, end)).select(pl.col("symbol").unique().sort()).collect().get_column("symbol").to_list()
             self._update(run_id, progress={"processed_symbols": 0, "total_symbols": len(symbols), "percent": 0})
             records: list[dict[str, object]] = []
-            cfg = WyckoffV2Config()
+            cfg = WyckoffV2Config(**request["v2_config"])
             report = run_event_backtest_frames(
                 self._frames(run_id, source, symbols, request["batch_size"]),
                 cfg,
@@ -272,6 +275,7 @@ class WyckoffV2ResearchService:
     def _canonical_request(request: Mapping[str, Any]) -> dict[str, Any]:
         allowed_entries = {
             "spring_aggressive", "spring_standard", "spring_conservative", "lps_standard",
+            "spring_test_confirmed", "spring_direct_confirmed",
             "spring_confirm_atr", "spring_confirm_clv", "spring_confirm_volume",
             "spring_confirm_clv_volume", "spring_confirm_swing_high", "lps_classic_standard",
             "lps_classic_swing_high", "lps_classic_sos_held_20", "lps_classic_sos_held_30",
@@ -292,7 +296,20 @@ class WyckoffV2ResearchService:
         benchmark = str(request.get("benchmark", "all_a"))
         if benchmark not in {"all_a", "000300.SH", "none"}:
             raise ValueError("benchmark must be all_a, 000300.SH, or none")
-        return {"start_date": start, "end_date": end, "entries": entries, "experiment_variants": experiment_variants, "universe": "all", "benchmark": benchmark, "horizons": horizons, "batch_size": 100, "v2_config": asdict(WyckoffV2Config())}
+        overrides = request.get("v2_config") or {}
+        allowed = {
+            "lps_negative_filter_enabled", "lps_negative_volume_decline_atr_min",
+            "lps_negative_close_position_max", "lps_negative_relative_volume_min",
+            "lps_negative_large_decline_atr_min", "lps_negative_extreme_decline_atr_min",
+        }
+        allowed.update(field.name for field in fields(WyckoffV2Config) if field.name.startswith("spring_test_"))
+        if not isinstance(overrides, Mapping) or set(overrides) - allowed:
+            raise ValueError("v2_config contains unsupported research parameters")
+        try:
+            cfg = WyckoffV2Config(**{**asdict(WyckoffV2Config()), **overrides})
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid V2 research parameters") from exc
+        return {"start_date": start, "end_date": end, "entries": entries, "experiment_variants": experiment_variants, "universe": "all", "benchmark": benchmark, "horizons": horizons, "batch_size": 100, "v2_config": asdict(cfg)}
 
     @staticmethod
     def _config_hash(request: Mapping[str, Any]) -> str:

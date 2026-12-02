@@ -8,6 +8,9 @@
 
 ## 实现
 
+- [Wyckoff 动态区间与工作进度](implementation/wyckoff-adaptive-range.md)：当前正式准入、Spring/LPS 优化、验证记录、性能归档与待实现的区域/RR 入场设计。
+- [Wyckoff 观察池](strategy/WYCKOFF_WATCHLIST.md)：每日复查范围、事件存储、期限和手动移出。
+- [TDX Sector / RS / Wyckoff 路径](implementation/tdx-sector-rs-wyckoff.md)：TDX 每日快照、L3 上下文与历史数据边界。
 - `implementation/volume-profile/`：分钟 VP V1、Batch/Cache 性能与工程约束。
 - `ai-context/`：架构、数据契约、扩展点和 AI 开发导航。
 

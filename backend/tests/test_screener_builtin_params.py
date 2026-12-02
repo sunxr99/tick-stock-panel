@@ -85,7 +85,7 @@ class _CapturingStrategyEngine:
             "strategy_ids": strategy_ids,
         })
         return {
-            strategy_id: ScreenerResult(as_of=context.as_of, strategy=strategy_id)
+            strategy_id: ScreenerResult(as_of=context.as_of, strategy=strategy_id, elapsed_ms=1234.5)
             for strategy_id in strategy_ids or []
         }
 
@@ -173,7 +173,7 @@ def test_batch_summary_response_still_writes_full_cache(monkeypatch, tmp_path):
 
     assert payload == {
         "as_of": "2026-07-15",
-        "results": {"builtin_strategy": {"total": 0, "as_of": "2026-07-15"}},
+        "results": {"builtin_strategy": {"total": 0, "as_of": "2026-07-15", "elapsed_ms": 1234.5}},
     }
     assert written[0][2]["builtin_strategy"]["rows"] == []
 

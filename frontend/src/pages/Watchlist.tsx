@@ -38,7 +38,7 @@ import { VIRTUAL_LIST_THRESHOLD, useParentScroll } from '@/components/virtual-li
 import { useTableSort } from '@/components/stock-table/useTableSort'
 import { MiniCandlestick } from '@/components/stock-table/MiniCandlestick'
 import { MiniIntraday } from '@/components/stock-table/MiniIntraday'
-import { boardTag, renderBuiltinDataCell } from '@/components/stock-table/primitives'
+import { boardTag, renderBuiltinDataCell, StockSymbolButton } from '@/components/stock-table/primitives'
 import { getSignals, signalCls, getSortValue, getIntradaySortValue, UNSORTABLE_KEYS } from '@/lib/stock-table'
 import { resolveCandleConfig, resolveIntradayConfig } from '@/lib/list-columns'
 import { useQuoteStatus, useCapabilities, usePreferences } from '@/lib/useSharedQueries'
@@ -628,7 +628,7 @@ const StockCard = React.memo(function StockCard({
       {signals.length > 0 && (
         <div className="pl-4 pr-2.5 pt-1.5 pb-2 flex flex-wrap gap-1">
           {signals.slice(0, 3).map(s => (
-            <span key={s.label} className={`inline-block px-1.5 py-[1px] rounded text-[9px] font-medium leading-tight ${signalCls(s.type)}`}>
+            <span key={s.key ?? s.label} title={s.title} className={`inline-block px-1.5 py-[1px] rounded text-[9px] font-medium leading-tight ${signalCls(s)}`}>
               {s.label}
             </span>
           ))}
@@ -1725,30 +1725,15 @@ export function Watchlist() {
                 const name = r.rt_name ?? r.name
                 // 自选页 symbol 列：预览 + 内嵌删除（减号图标，二次确认）
                 if (key === 'symbol') {
-                  const board = boardTag(r.symbol)
                   return (
                     <td className="px-1.5 py-1.5">
                       <div className="flex items-center gap-1 w-full">
-                        <button
-                          type="button"
+                        <StockSymbolButton
+                          symbol={r.symbol}
+                          name={name}
                           onClick={() => { setPreviewSymbol(r.symbol); setPreviewName(name ?? '') }}
-                          className="flex items-center gap-1 text-left min-w-0"
-                        >
-                          <span className="font-mono text-foreground text-xs group-hover:text-accent transition-colors duration-150">
-                            {r.symbol}
-                          </span>
-                          {name && (
-                            <span className="text-xs text-secondary truncate group-hover:text-foreground transition-colors duration-150">
-                              {name}
-                            </span>
-                          )}
-                          {board ? (
-                            <span className={`shrink-0 inline-flex items-center justify-center w-[18px] h-[18px] rounded text-[9px] font-bold leading-none border ${board.color}`}>
-                              {board.label}
-                            </span>
-                          ) : null}
-                          {monitoredSymbols.has(r.symbol) && <span className="ml-2"><RealtimeDot /></span>}
-                        </button>
+                          trailing={monitoredSymbols.has(r.symbol) ? <span className="ml-2"><RealtimeDot /></span> : undefined}
+                        />
                         {/* 删除入口：从分组移除 + 从自选移除(二次确认) + 移到顶部 */}
                         <div className="ml-auto pl-1 shrink-0">
                           {confirmRemove === r.symbol ? (
@@ -1832,7 +1817,7 @@ export function Watchlist() {
                       {signals.length > 0 && (
                         <div className="flex flex-wrap gap-0.5">
                           {signals.slice(0, 3).map((s) => (
-                            <span key={s.label} className={`inline-block px-1.5 py-px rounded text-[10px] font-medium leading-tight ${signalCls(s.type)}`}>
+                            <span key={s.key ?? s.label} title={s.title} className={`inline-block px-1.5 py-px rounded text-[10px] font-medium leading-tight ${signalCls(s)}`}>
                               {s.label}
                             </span>
                           ))}

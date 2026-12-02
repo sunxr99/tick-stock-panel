@@ -23,6 +23,14 @@ def test_same_day_partial_writes_merge_strategy_results(tmp_path):
     assert cached["results"]["strategy_b"]["rows"][0]["symbol"] == "600000.SH"
 
 
+def test_cache_preserves_strategy_elapsed_time(tmp_path):
+    result = _result("000001.SZ")
+    result["elapsed_ms"] = 1234.5
+    strategy_cache.write_cache(tmp_path, "2026-07-20", {"strategy_a": result})
+
+    assert strategy_cache.read_cache(tmp_path)["results"]["strategy_a"]["elapsed_ms"] == 1234.5
+
+
 def test_same_day_update_replaces_only_target_strategy_and_keeps_ever_rows(tmp_path):
     strategy_cache.write_cache(tmp_path, "2026-07-20", {
         "strategy_a": _result("000001.SZ"),

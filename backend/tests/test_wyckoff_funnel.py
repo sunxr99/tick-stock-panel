@@ -13,9 +13,15 @@ from app.services.volume_profile import (
     VolumeProfileMode,
     VolumeProfileRequest,
 )
-from app.strategy.engine import StrategyDataContext, StrategyEngine
+from app.strategy.engine import (
+    StrategyDataContext,
+    StrategyEngine,
+    _iter_wyckoff_v2,
+    _run_wyckoff_v2_one,
+)
 from app.wyckoff.config import FunnelConfig
 from app.wyckoff.funnel import FunnelResult, _liquid_enough, run_funnel
+from app.wyckoff.v2 import WyckoffV2Config
 
 
 def _history(multiplier: float) -> pd.DataFrame:
@@ -32,6 +38,69 @@ def _history(multiplier: float) -> pd.DataFrame:
             "pct_chg": pd.Series(close).pct_change().fillna(0.0) * 100,
         }
     )
+
+
+def test_parallel_v2_replay_matches_serial_and_preserves_errors(tmp_path) -> None:
+    symbols = ["000001.SZ", "000002.SZ", "000003.SZ"]
+    frames = {
+        symbols[0]: _history(1.2),
+        symbols[1]: _history(1.5),
+        symbols[2]: _history(1.1).drop(columns="volume"),
+    }
+    config = WyckoffV2Config(range_detection_mode="adaptive")
+
+    serial = list(_iter_wyckoff_v2(symbols, frames, config, workers=1, archive_root=tmp_path))
+    parallel = list(_iter_wyckoff_v2(symbols, frames, config, workers=2, archive_root=tmp_path))
+
+    assert [(symbol, analysis, error) for symbol, analysis, error, _, _, _ in parallel] == [
+        (symbol, analysis, error) for symbol, analysis, error, _, _, _ in serial
+    ]
+    assert [row[0] for row in parallel] == symbols
+    assert sum(row[5] for row in parallel) == 2
+    assert parallel[2][1] is None
+    assert "volume" in parallel[2][2]
+
+
+def test_v2_replay_continues_if_range_archive_cannot_be_written(tmp_path) -> None:
+    blocked = tmp_path / "not_a_directory"
+    blocked.write_text("occupied", encoding="utf-8")
+    cfg = WyckoffV2Config(range_detection_mode="adaptive")
+    analysis, error, _, _, _ = _run_wyckoff_v2_one("000001.SZ", _history(1.2), cfg, blocked)
+    assert error is None
+    assert analysis is not None
+
+
+def test_v2_full_archive_invalidates_revised_prices_and_config(tmp_path, monkeypatch) -> None:
+    frame = _history(1.2)
+    cfg = WyckoffV2Config(range_detection_mode="adaptive")
+    initial, error, _, _, full_hit = _run_wyckoff_v2_one("000001.SZ", frame, cfg, tmp_path)
+    assert error is None and initial is not None and full_hit == 0
+    cached, error, _, _, full_hit = _run_wyckoff_v2_one("000001.SZ", frame, cfg, tmp_path)
+    assert error is None and cached == initial and full_hit == 1
+
+    with monkeypatch.context() as changed_code:
+        changed_code.setattr("app.wyckoff.v2.replay_archive._algorithm_digest", lambda: "changed")
+        recompiled, error, range_hits, _, full_hit = _run_wyckoff_v2_one(
+            "000001.SZ", frame, cfg, tmp_path,
+        )
+        assert error is None and recompiled == initial
+        assert full_hit == 0 and range_hits == 0
+        from app.wyckoff.v2.replay_archive import AnalysisArchive
+        assert AnalysisArchive(tmp_path, "000001.SZ", cfg, frame).load() == recompiled
+
+    next(tmp_path.glob("*.analysis.json.gz")).write_bytes(b"invalid gzip archive")
+    recovered, error, _, _, full_hit = _run_wyckoff_v2_one("000001.SZ", frame, cfg, tmp_path)
+    assert error is None and recovered == initial and full_hit == 0
+
+    revised = frame.copy()
+    revised.loc[60, "close"] += 0.1
+    changed, error, _, _, full_hit = _run_wyckoff_v2_one("000001.SZ", revised, cfg, tmp_path)
+    assert error is None and changed is not None and full_hit == 0
+    assert changed == _run_wyckoff_v2_one("000001.SZ", revised, cfg)[0]
+
+    changed_config = WyckoffV2Config(range_detection_mode="adaptive", adaptive_min_quality=0.7)
+    _, error, _, _, full_hit = _run_wyckoff_v2_one("000001.SZ", revised, changed_config, tmp_path)
+    assert error is None and full_hit == 0
 
 
 def test_funnel_keeps_each_layer_and_snapshot_evidence() -> None:
@@ -405,8 +474,9 @@ def test_engine_unions_l1_today_v2_signals_with_l3_without_czsc(monkeypatch) -> 
 
     def analyze(symbol, _frame, _config):
         scanned.append(symbol)
-        event_type = {symbols[0]: "LPS", symbols[1]: "SOS", symbols[2]: "EVR_BULLISH_ABSORPTION"}.get(symbol)
-        events = ([{"event_type": event_type, "state": "SOS_CANDIDATE"}] if event_type else [])
+        event_type = {symbols[0]: "LPS", symbols[1]: "SOS", symbols[2]: "EVR_BULLISH_ABSORPTION", symbols[3]: "SPRING_NEUTRAL"}.get(symbol)
+        state = "SPRING_TEST_CANDIDATE" if symbol == symbols[3] else "SOS_CANDIDATE"
+        events = ([{"event_type": event_type, "state": state}] if event_type else [])
         return SimpleNamespace(
             latest_payload=lambda _as_of: {
                 "signals": [], "entries": [], "events": events, "active_event": None,

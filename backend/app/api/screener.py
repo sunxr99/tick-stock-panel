@@ -246,6 +246,7 @@ def _archive_signature(
             **overrides,
             "_vp_context_version": VP_CONTEXT_VERSION,
             "_wyckoff_selection_version": WYCKOFF_SELECTION_VERSION,
+            "_wyckoff_watchlist_contract": 1,
         }
     return strategy_result_archive.signature(
         strategy_id=strategy_id,
@@ -262,6 +263,33 @@ def _with_archive(result: dict, archive: dict | None) -> dict:
     if archive is None:
         return result
     return {**result, "archive": archive}
+
+
+def _update_wyckoff_watchlist(data_dir, as_of, result: dict | None) -> None:
+    """Apply a completed latest-day run without making the formal result depend on storage."""
+    from datetime import time as clock_time
+
+    from app.market_time import cn_now
+
+    now = cn_now()
+    if str(as_of) != now.date().isoformat() or now.time() < clock_time(15, 0):
+        return
+    if not isinstance(result, dict):
+        return
+    evidence = result.get("evidence") or {}
+    observations = evidence.get("watchlist_observations")
+    trading_dates = evidence.get("watchlist_trading_dates")
+    if not isinstance(observations, dict) or not isinstance(trading_dates, list):
+        return
+    try:
+        from app.services import wyckoff_watchlist
+
+        wyckoff_watchlist.update(
+            data_dir, as_of=str(as_of), observations=observations,
+            trading_dates=trading_dates,
+        )
+    except Exception:
+        logger.exception("Wyckoff observation list update failed")
 
 
 @router.get("/strategies")
@@ -353,6 +381,11 @@ def run_preset(req: PresetRequest, request: Request):
             )
             if archived is not None:
                 archived_result, archive_meta = archived
+                if (
+                    req.strategy_id == "wyckoff_funnel" and req.asset_type == "stock"
+                    and req.timeframe == "1d" and not req.pool and as_of == svc.latest_date()
+                ):
+                    _update_wyckoff_watchlist(data_dir, as_of, archived_result)
                 ext_values = _load_ext_value_maps(repo, req.ext_columns)
                 return _result_with_ext(_with_archive(archived_result, archive_meta), ext_values)
         context = svc.build_strategy_context(
@@ -376,6 +409,11 @@ def run_preset(req: PresetRequest, request: Request):
 
     safe_data = _safe(asdict(result))
     safe_data["as_of"] = str(as_of)
+    if (
+        req.strategy_id == "wyckoff_funnel" and req.asset_type == "stock"
+        and req.timeframe == "1d" and not req.pool and as_of == svc.latest_date()
+    ):
+        _update_wyckoff_watchlist(data_dir, as_of, safe_data)
     archive_meta = None
     if req.timeframe == "1d":
         try:
@@ -454,6 +492,18 @@ def get_cached(
     return _cache_payload_with_ext(cached, ext_values)
 
 
+def _elapsed_summary_field(result: dict) -> dict[str, float]:
+    elapsed = result.get("elapsed_ms")
+    if (
+        isinstance(elapsed, (int, float))
+        and not isinstance(elapsed, bool)
+        and math.isfinite(elapsed)
+        and elapsed >= 0
+    ):
+        return {"elapsed_ms": float(elapsed)}
+    return {}
+
+
 @router.get("/cached-summary")
 def get_cached_summary(request: Request):
     """返回策略卡片所需的轻量摘要，不序列化股票明细。"""
@@ -463,6 +513,7 @@ def get_cached_summary(request: Request):
         sid: {
             "total": int(result.get("total") or 0),
             "as_of": result.get("as_of"),
+            **_elapsed_summary_field(result),
         }
         for sid, result in results.items()
         if isinstance(result, dict)
@@ -511,7 +562,7 @@ def get_cached_result(
         "strategy": strategy_id,
         "rows": _rows_with_ext(raw_result.get("rows") or [], ext_values),
         "total": int(raw_result.get("total") or 0),
-        "elapsed_ms": 0.0,
+        "elapsed_ms": _elapsed_summary_field(raw_result).get("elapsed_ms", 0.0),
     }
 
     ever_rows = None
@@ -716,6 +767,9 @@ def run_all(request: Request, body: Optional[dict] = None):
             except Exception:
                 logger.exception("strategy result archive write failed: %s", sid)
 
+    if asset_type == "stock" and timeframe == "1d" and as_of == svc.latest_date():
+        _update_wyckoff_watchlist(data_dir, as_of, results.get("wyckoff_funnel"))
+
     elapsed = (time.perf_counter() - t_total) * 1000
     logger.info("run_all: total took %.1fms (%d strategies)", elapsed, len(all_ids))
 
@@ -730,7 +784,11 @@ def run_all(request: Request, body: Optional[dict] = None):
         return {
             "as_of": str(as_of),
             "results": {
-                sid: {"total": result["total"], "as_of": result["as_of"]}
+                sid: {
+                    "total": result["total"],
+                    "as_of": result["as_of"],
+                    **_elapsed_summary_field(result),
+                }
                 for sid, result in results.items()
             },
         }

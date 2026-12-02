@@ -9,16 +9,17 @@ def numeric(frame: pd.DataFrame, column: str) -> pd.Series:
     return pd.to_numeric(frame[column], errors="coerce")
 
 
-def prepare_ohlcv(frame: pd.DataFrame) -> pd.DataFrame:
+def prepare_ohlcv(frame: pd.DataFrame, *, include_limit_data: bool = False) -> pd.DataFrame:
     required = ("date", "open", "high", "low", "close", "volume")
     missing = [column for column in required if column not in frame.columns]
     if missing:
         raise ValueError(f"Wyckoff v2 缺少 OHLCV 字段: {', '.join(missing)}")
-    result = frame.loc[:, required].copy()
+    optional = ("signal_limit_down", "raw_close", "limit_down", "has_price_limit") if include_limit_data else ()
+    result = frame.loc[:, (*required, *(column for column in optional if column in frame.columns))].copy()
     result["date"] = pd.to_datetime(result["date"], errors="coerce")
     for column in required[1:]:
         result[column] = numeric(result, column)
-    result = result.dropna().sort_values("date", kind="stable").drop_duplicates("date", keep="last")
+    result = result.dropna(subset=required).sort_values("date", kind="stable").drop_duplicates("date", keep="last")
     return result.reset_index(drop=True)
 
 

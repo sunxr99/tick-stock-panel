@@ -578,7 +578,7 @@ export function ScreenerTable({
             {signals.length > 0 ? (
               <div className="flex flex-wrap gap-0.5">
                 {signals.slice(0, 3).map((s) => (
-                  <span key={s.label} className={`inline-block px-1.5 py-px rounded text-[10px] font-medium leading-tight ${signalCls(s.type)}`}>
+                  <span key={s.key ?? s.label} title={s.title} className={`inline-block px-1.5 py-px rounded text-[10px] font-medium leading-tight ${signalCls(s)}`}>
                     {s.label}
                   </span>
                 ))}

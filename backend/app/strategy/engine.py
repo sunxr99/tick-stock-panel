@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
@@ -50,6 +53,81 @@ DEFAULT_BASIC_FILTER: dict = {
 
 # 叠加策略硬上限：子策略数量。控制信号计算成本与字段并集膨胀，避免 OOM。
 MAX_COMPOSITE_CHILDREN = 8
+
+
+def _run_wyckoff_v2_one(
+    symbol: str, frame: Any, config: Any, archive_root: Path | None = None,
+) -> tuple[Any | None, str | None, int, int, int]:
+    """Return a single symbol's replay; process workers never touch shared caches."""
+    from app.wyckoff.v2 import analyze_wyckoff_v2
+    from app.wyckoff.v2.replay_archive import AnalysisArchive, RangeScanArchive
+
+    analysis_archive = None
+    if archive_root is not None:
+        try:
+            analysis_archive = AnalysisArchive(archive_root, symbol, config, frame)
+            cached = analysis_archive.load()
+            if cached is not None:
+                return cached, None, 0, 0, 1
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            logger.debug("wyckoff v2 full archive unavailable for %s: %s", symbol, exc)
+    archive = None
+    if archive_root is not None:
+        try:
+            archive = RangeScanArchive(archive_root, symbol, config)
+        except (OSError, TypeError, ValueError) as exc:
+            logger.debug("wyckoff v2 range archive unavailable for %s: %s", symbol, exc)
+    try:
+        analysis = (
+            analyze_wyckoff_v2(symbol, frame, config, range_archive=archive)
+            if archive is not None else analyze_wyckoff_v2(symbol, frame, config)
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        return None, str(exc), 0, 0, 0
+    if archive is not None:
+        try:
+            archive.flush()
+        except (OSError, TypeError, ValueError) as exc:
+            logger.warning("wyckoff v2 range archive unavailable for %s: %s", symbol, exc)
+    if analysis_archive is not None:
+        try:
+            analysis_archive.save(analysis)
+        except (OSError, TypeError, ValueError) as exc:
+            logger.warning("wyckoff v2 full archive unavailable for %s: %s", symbol, exc)
+    return analysis, None, archive.hits if archive is not None else 0, archive.misses if archive is not None else 0, 0
+
+
+def _iter_wyckoff_v2(
+    symbols: list[str], frames: dict[str, Any], config: Any, workers: int,
+    archive_root: Path | None = None,
+):
+    """Keep at most two tasks per worker in flight to bound Windows spawn memory."""
+    if workers <= 1:
+        for symbol in symbols:
+            analysis, error, hits, misses, full_hit = _run_wyckoff_v2_one(symbol, frames[symbol], config, archive_root)
+            yield symbol, analysis, error, hits, misses, full_hit
+        return
+
+    pending = deque()
+    ohlcv = ("date", "open", "high", "low", "close", "volume")
+    limit_columns = ("signal_limit_down", "raw_close", "limit_down", "has_price_limit")
+    with ProcessPoolExecutor(max_workers=workers) as executor:
+        for symbol in symbols:
+            frame = frames[symbol]
+            # Pass only the negative filter's additional point-in-time inputs.
+            if all(column in frame.columns for column in ohlcv):
+                include_limits = config.lps_negative_filter_enabled or config.spring_test_negative_filter_enabled
+                columns = (*ohlcv, *(column for column in limit_columns if include_limits and column in frame.columns))
+                frame = frame.loc[:, columns]
+            pending.append((symbol, executor.submit(_run_wyckoff_v2_one, symbol, frame, config, archive_root)))
+            if len(pending) >= workers * 2:
+                completed_symbol, future = pending.popleft()
+                analysis, error, hits, misses, full_hit = future.result()
+                yield completed_symbol, analysis, error, hits, misses, full_hit
+        while pending:
+            completed_symbol, future = pending.popleft()
+            analysis, error, hits, misses, full_hit = future.result()
+            yield completed_symbol, analysis, error, hits, misses, full_hit
 
 
 def _normalize_param_defs(params: Any) -> list[dict]:
@@ -1161,33 +1239,86 @@ class StrategyEngine:
         for trigger, hits in result.triggers.items():
             for symbol, _score in hits:
                 trigger_lists.setdefault(symbol, []).append(trigger)
-        from app.wyckoff.v2 import WyckoffV2Config, analyze_wyckoff_v2
+        from app.config import settings
+        from app.services import wyckoff_watchlist
+        from app.wyckoff.v2 import WyckoffV2Config
 
         as_of = str(context.as_of)
         v2_config = WyckoffV2Config(range_detection_mode="adaptive")
         v2_payloads: dict[str, dict] = {}
+        watchlist_observations: dict[str, dict] = {}
         v2_trading_ranges: dict[str, dict] = {}
         v2_errors: dict[str, str] = {}
         v2_event_counts: dict[str, int] = {}
         v2_entry_counts: dict[str, int] = {}
         v2_signal_symbols: set[str] = set()
-        for symbol in result.layer1_symbols:
+        v2_archive_hits = 0
+        v2_archive_misses = 0
+        v2_full_archive_hits = 0
+        v2_started_at = time.perf_counter()
+        requested_workers = min(settings.wyckoff_v2_workers, os.cpu_count() or 1)
+        data_dir = getattr(getattr(context.repo, "store", None), "data_dir", None)
+        try:
+            latest_date = getattr(context.repo, "latest_enriched_date", None)
+            live_run = not callable(latest_date) or latest_date() == context.as_of
+            watched_symbols = (
+                set(wyckoff_watchlist.active_symbols(data_dir))
+                if data_dir is not None and live_run else set()
+            )
+        except (OSError, ValueError):
+            logger.exception("Wyckoff observation list unavailable")
+            watched_symbols = set()
+        layer1_symbols = set(result.layer1_symbols)
+        scan_symbols = list(result.layer1_symbols) + sorted((watched_symbols - layer1_symbols) & df_map.keys())
+        v2_workers = requested_workers if len(scan_symbols) >= requested_workers * 32 else 1
+        archive_root = Path(data_dir) / "wyckoff_v2_range_archive" if data_dir is not None else None
+        for symbol, analysis, error, hits, misses, full_hit in _iter_wyckoff_v2(
+            scan_symbols, df_map, v2_config, v2_workers, archive_root,
+        ):
+            v2_archive_hits += hits
+            v2_archive_misses += misses
+            v2_full_archive_hits += full_hit
+            if error is not None:
+                logger.warning("wyckoff v2 analysis skipped for %s: %s", symbol, error)
+                v2_errors[symbol] = error
+                continue
             try:
-                analysis = analyze_wyckoff_v2(symbol, df_map[symbol], v2_config)
+                if analysis is None:
+                    raise ValueError("wyckoff v2 returned no analysis")
                 payload = analysis.latest_payload(as_of)
                 v2_payloads[symbol] = payload
+                frame = df_map[symbol]
+                checked = bool(not frame.empty and str(frame["date"].iloc[-1])[:10] == as_of)
+                if symbol in watched_symbols or any(
+                    wyckoff_watchlist.signal_for_event(event, as_of)
+                    for event in payload["events"]
+                ):
+                    raw_price = frame["raw_close"].iloc[-1] if checked and "raw_close" in frame else None
+                    try:
+                        signal_price = float(raw_price) if raw_price is not None else None
+                    except (TypeError, ValueError):
+                        signal_price = None
+                    watchlist_observations[symbol] = {
+                        "as_of": as_of,
+                        "checked": checked,
+                        "name": name_map.get(symbol, ""),
+                        "price": signal_price if signal_price is not None and np.isfinite(signal_price) else None,
+                        "events": payload["events"],
+                        "active_event": payload.get("active_event"),
+                    }
                 signal_events = [
                     event for event in payload["events"]
                     if event["state"] not in {
                         "HARD_INVALIDATION", "TEST_TIMEOUT", "TEST_REJECTED",
                         "NO_FOLLOW_THROUGH", "SOS_FAILED", "LPS_FAILED",
+                        "SPRING_TEST_CANDIDATE",
                     }
                     and (
                         event["event_type"] in {"SOS", "LPS", "LPS_SHALLOW"}
                         or str(event["event_type"]).startswith("SPRING_")
                     )
                 ]
-                if signal_events or payload["entries"]:
+                if symbol in layer1_symbols and (signal_events or payload["entries"]):
                     v2_signal_symbols.add(symbol)
                 selected_range = analysis.diagnostics.get("selected_range")
                 if isinstance(selected_range, dict):
@@ -1247,6 +1378,11 @@ class StrategyEngine:
             "mode": "l1_signal_scan",
             "affects_formal_selection": True,
             "range_detection_mode": "adaptive",
+            "workers": v2_workers,
+            "elapsed_ms": round((time.perf_counter() - v2_started_at) * 1000),
+            "range_archive_hits": v2_archive_hits,
+            "range_archive_misses": v2_archive_misses,
+            "full_archive_hits": v2_full_archive_hits,
             "trading_ranges": v2_trading_ranges,
             "range_count": len(v2_trading_ranges),
             "analysed_symbols": len(v2_payloads),
@@ -1445,6 +1581,8 @@ class StrategyEngine:
             scores={},
             evidence={
                 "wyckoff_snapshot": snapshot,
+                "watchlist_observations": watchlist_observations,
+                "watchlist_trading_dates": [str(value)[:10] for value in context.history["date"].unique().sort().to_list()],
                 "all_wyckoff_candidate_count": len(result.layer3_symbols),
                 "wyckoff_research_trigger_count": len(result.research_trigger_symbols),
                 "wyckoff_research_trigger_affects_formal_selection": False,

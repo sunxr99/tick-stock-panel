@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -161,6 +162,14 @@ def _compact_result(result: Any, as_of: str) -> dict[str, Any]:
         "as_of": str(result.get("as_of") or as_of),
         "rows": rows,
     }
+    elapsed_ms = result.get("elapsed_ms")
+    if (
+        isinstance(elapsed_ms, (int, float))
+        and not isinstance(elapsed_ms, bool)
+        and math.isfinite(elapsed_ms)
+        and elapsed_ms >= 0
+    ):
+        compact["elapsed_ms"] = float(elapsed_ms)
     evidence = result.get("evidence")
     if isinstance(evidence, dict) and evidence:
         compact["evidence"] = evidence

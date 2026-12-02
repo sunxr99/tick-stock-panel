@@ -12,6 +12,15 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+try:
+    from numba import njit
+except ImportError:
+    def njit(*args, **kwargs):
+        def decorator(func):
+            return func
+
+        return decorator
+
 from app.wyckoff.v2.config import WyckoffV2Config
 from app.wyckoff.v2.models import TradingRangeSnapshot
 
@@ -58,12 +67,15 @@ class AdaptiveRangeScan:
     candidates: tuple[AdaptiveRangeCandidate, ...]
 
 
-def _independent_tests(values: np.ndarray, boundary: float, tolerance: float, gap: int, *, side: str) -> int:
-    """A fresh test requires leaving the boundary zone before returning."""
+@njit(cache=True, nogil=True)
+def _independent_tests_kernel(
+    values: np.ndarray, boundary: float, tolerance: float, gap: int, support_side: bool,
+) -> int:
     count = 0
     last_touch = -gap
     left_zone = True
-    for position, value in enumerate(values):
+    for position in range(len(values)):
+        value = values[position]
         if not np.isfinite(value):
             continue
         touching = abs(value - boundary) <= tolerance
@@ -72,9 +84,14 @@ def _independent_tests(values: np.ndarray, boundary: float, tolerance: float, ga
                 count += 1
                 last_touch = position
             left_zone = False
-        elif not touching and (value > boundary + tolerance if side == "support" else value < boundary - tolerance):
+        elif not touching and (value > boundary + tolerance if support_side else value < boundary - tolerance):
             left_zone = True
     return count
+
+
+def _independent_tests(values: np.ndarray, boundary: float, tolerance: float, gap: int, *, side: str) -> int:
+    """A fresh test requires leaving the boundary zone before returning."""
+    return _independent_tests_kernel(values, boundary, tolerance, gap, side == "support")
 
 
 def select_adaptive_range(candidates: tuple[AdaptiveRangeCandidate, ...], cfg: WyckoffV2Config) -> AdaptiveRangeCandidate | None:

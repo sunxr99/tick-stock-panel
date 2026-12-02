@@ -4,6 +4,8 @@ import { api, type KlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { klineDailyQueryOptions } from '@/lib/kline'
 import { storage } from '@/lib/storage'
+import type { WyckoffNode } from '@/lib/wyckoffChart'
+import type { WyckoffStateInterval } from '@/lib/api'
 import {
   EChartsCandlestick,
   OVERLAY_INDICATORS,
@@ -32,6 +34,11 @@ interface Props {
   className?: string
   dateRange?: { start: string; end: string }
   markers?: ChartMarker[]
+  wyckoffMarkers?: ChartMarker[]
+  wyckoffNodes?: WyckoffNode[]
+  wyckoffIntervals?: WyckoffStateInterval[]
+  onWyckoffClick?: (node: WyckoffNode) => void
+  selectedEventDate?: string
   ranges?: ChartRange[]
   priceLines?: ChartPriceLine[]
   showLimitMarkers?: boolean
@@ -118,6 +125,11 @@ export function StockDailyKChart({
   className,
   dateRange: externalDateRange,
   markers,
+  wyckoffMarkers,
+  wyckoffNodes,
+  wyckoffIntervals,
+  onWyckoffClick,
+  selectedEventDate,
   ranges,
   priceLines,
   showLimitMarkers = true,
@@ -189,7 +201,11 @@ export function StockDailyKChart({
   let subExtraH = 0
   activeSubDefs.forEach(def => { subExtraH += SUB_INFO_H + def.height })
   if (activeSubDefs.length > 0) subExtraH += activeSubDefs.length * SUB_GAP + 14
-  const chartHeight = height + subExtraH
+  const timelineVisible = wyckoffNodes !== undefined
+  const chartIndicators = timelineVisible
+    ? [...(activeIndicators.includes('vol') ? ['vol'] : []), 'wyckoff', ...activeIndicators.filter(key => key !== 'vol')]
+    : activeIndicators
+  const chartHeight = height + subExtraH + (timelineVisible ? 190 : 0)
 
   if (!symbol) return null
 
@@ -230,8 +246,8 @@ export function StockDailyKChart({
         </div>
       )}
       {showIndicatorControls && rows.length > 0 && (
-        <div className="flex items-center gap-1.5 px-1 pb-0.5">
-          {SUB_CHARTS.map(ind => (
+        <div className="flex flex-wrap items-center gap-1.5 whitespace-nowrap px-1 pb-0.5">
+          {SUB_CHARTS.filter(ind => ind.key !== 'wyckoff').map(ind => (
             <button
               key={ind.key}
               onClick={() => toggleIndicator(ind.key)}
@@ -310,21 +326,25 @@ export function StockDailyKChart({
       {rows.length > 0 && (
         <EChartsCandlestick
           data={rows}
-          markers={allMarkers}
+          markers={[...(showMarkers ? allMarkers : []), ...(wyckoffMarkers ?? [])]}
           ranges={ranges}
           priceLines={priceLines}
           height={chartHeight - 22}
           showMA={showMA}
           showInfoBar={showInfoBar}
-          showMarkers={showMarkers}
+          showMarkers
           stockInfo={stockInfo}
           symbol={symbol}
           linkedPrice={linkedPrice}
           onDateClick={onDateClick}
           onPriceDoubleClick={onPriceDoubleClick}
           visibleBars={visibleBars}
-          activeIndicators={activeIndicators}
+          activeIndicators={chartIndicators}
           volumeCompare={volumeCompare}
+          wyckoffNodes={wyckoffNodes}
+          wyckoffIntervals={wyckoffIntervals}
+          onWyckoffClick={onWyckoffClick}
+          selectedEventDate={selectedEventDate}
         />
       )}
     </div>

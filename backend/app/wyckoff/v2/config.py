@@ -9,6 +9,7 @@ Wyckoff constants and should be calibrated with the replay report.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Literal
 
 
@@ -46,9 +47,20 @@ class WyckoffV2Config:
     spring_test_max_bars: int = 10
     spring_test_normal_volume_window: int = 20
     spring_test_normal_volume_ratio: float = 0.80
+    spring_test_volume_to_spring_max: float = 0.60
+    spring_test_high_effort_volume_to_normal_max: float = 1.20
+    spring_test_close_below_support_atr: float = 0.50
     spring_test_max_distance_atr: float = 1.0
     spring_test_spread_ratio_max: float = 0.80
+    spring_test_range_atr_max: float = 1.0
+    # Retained for old serialized research configs; CLV is diagnostic only.
     spring_test_min_clv: float = 0.55
+    spring_test_negative_filter_enabled: bool = True
+    spring_test_negative_volume_decline_atr_min: float = 1.0
+    spring_test_negative_close_position_max: float = 0.30
+    spring_test_negative_relative_volume_min: float = 1.50
+    spring_test_negative_large_decline_atr_min: float = 1.50
+    spring_test_negative_extreme_decline_atr_min: float = 2.50
 
     sos_breakout_atr_min: float = 0.30
     sos_spread_atr_min: float = 1.20
@@ -65,6 +77,12 @@ class WyckoffV2Config:
     lps_normal_volume_window: int = 20
     lps_volume_to_normal_max: float = 0.90
     lps_turning_lookback: int = 3
+    lps_negative_filter_enabled: bool = True
+    lps_negative_volume_decline_atr_min: float = 1.0
+    lps_negative_close_position_max: float = 0.30
+    lps_negative_relative_volume_min: float = 1.50
+    lps_negative_large_decline_atr_min: float = 1.50
+    lps_negative_extreme_decline_atr_min: float = 2.50
 
     # P1 research variants.  These are intentionally not selection rules: the
     # replay emits each eligible variant independently for A/B comparison.
@@ -93,6 +111,36 @@ class WyckoffV2Config:
     evr_bearish_max_clv: float = 0.40
 
     def __post_init__(self) -> None:
+        if type(self.spring_test_negative_filter_enabled) is not bool:
+            raise ValueError("spring_test_negative_filter_enabled must be a boolean")
+        if type(self.spring_test_normal_volume_window) is not int or self.spring_test_normal_volume_window < 1:
+            raise ValueError("spring_test_normal_volume_window must be a positive integer")
+        for name in (
+            "spring_test_normal_volume_ratio", "spring_test_volume_to_spring_max",
+            "spring_test_high_effort_volume_to_normal_max", "spring_test_range_atr_max",
+            "spring_test_negative_volume_decline_atr_min", "spring_test_negative_relative_volume_min",
+            "spring_test_negative_large_decline_atr_min", "spring_test_negative_extreme_decline_atr_min",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be a positive finite number")
+        value = self.spring_test_close_below_support_atr
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value < 0:
+            raise ValueError("spring_test_close_below_support_atr must be a nonnegative finite number")
+        value = self.spring_test_negative_close_position_max
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or not 0 <= value <= 1:
+            raise ValueError("spring_test_negative_close_position_max must be in [0, 1]")
+        if type(self.lps_negative_filter_enabled) is not bool:
+            raise ValueError("lps_negative_filter_enabled must be a boolean")
+        if isinstance(self.lps_negative_close_position_max, bool) or not isinstance(self.lps_negative_close_position_max, (int, float)) or not isfinite(self.lps_negative_close_position_max) or not 0 <= self.lps_negative_close_position_max <= 1:
+            raise ValueError("lps_negative_close_position_max must be in [0, 1]")
+        for name in (
+            "lps_negative_volume_decline_atr_min", "lps_negative_relative_volume_min",
+            "lps_negative_large_decline_atr_min", "lps_negative_extreme_decline_atr_min",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be a positive finite number")
         if self.range_detection_mode not in {"fixed", "adaptive"}:
             raise ValueError("range_detection_mode must be fixed or adaptive")
         windows = self.adaptive_range_windows

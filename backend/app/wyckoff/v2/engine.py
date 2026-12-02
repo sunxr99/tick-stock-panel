@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
@@ -13,14 +13,26 @@ from app.wyckoff.v2.diagnostics import summarize_events
 from app.wyckoff.v2.entry_policy import entry_from_event
 from app.wyckoff.v2.event_detector import evr_candidate, sos_candidate, spring_candidate
 from app.wyckoff.v2.features import clv, median_volume_before, numeric, prepare_ohlcv
-from app.wyckoff.v2.models import EntrySignal, TradingRangeSnapshot, WyckoffEvent, WyckoffV2Analysis
+from app.wyckoff.v2.lps_rejection import evaluate_lps_rejection
+from app.wyckoff.v2.models import (
+    EntrySignal,
+    TradingRangeSnapshot,
+    WyckoffEvent,
+    WyckoffStateTransition,
+    WyckoffV2Analysis,
+)
+from app.wyckoff.v2.range_diagnostics import multi_range_diagnostics, record_range_scan
 from app.wyckoff.v2.range_engine import (
     identify_range_before,
     prepare_range_inputs,
     scan_adaptive_ranges,
 )
 from app.wyckoff.v2.research_features import finite_research, spring_snapshot, test_snapshot
+from app.wyckoff.v2.spring_test import evaluate_spring_test
 from app.wyckoff.v2.state_machine import is_terminal
+
+if TYPE_CHECKING:
+    from app.wyckoff.v2.replay_archive import RangeScanArchive
 
 
 def _date(frame: pd.DataFrame, index: int) -> str:
@@ -43,6 +55,7 @@ def _event(
     reason: str = "",
     metrics: dict[str, float] | None = None,
     research: dict[str, object] | None = None,
+    range_diagnostics: dict | None = None,
 ) -> WyckoffEvent:
     return WyckoffEvent(
         event_id=_event_id(symbol, event_type, occurred_at),
@@ -57,6 +70,7 @@ def _event(
         reason=reason,
         metrics=metrics or {},
         research=finite_research(research or {}),
+        range_diagnostics=range_diagnostics or {},
     )
 
 
@@ -118,6 +132,7 @@ def analyze_wyckoff_v2(
     cfg: WyckoffV2Config | None = None,
     *,
     full_replay: bool = False,
+    range_archive: RangeScanArchive | None = None,
 ) -> WyckoffV2Analysis:
     """Replay OHLCV in order and return independently-derived event chains.
 
@@ -125,14 +140,14 @@ def analyze_wyckoff_v2(
     has no dependency on legacy trigger/stage/score output.
     """
     cfg = cfg or WyckoffV2Config()
-    frame = prepare_ohlcv(source)
+    frame = prepare_ohlcv(source, include_limit_data=cfg.lps_negative_filter_enabled or cfg.spring_test_negative_filter_enabled)
     # A parent SOS cannot produce an LPS after its configured horizon.  Older
     # bars therefore cannot alter any active chain and need not be replayed on
     # every all-market scan.
     range_lookback = cfg.range_lookback if cfg.range_detection_mode == "fixed" else max(cfg.adaptive_range_windows)
     min_range_bars = cfg.range_min_bars if cfg.range_detection_mode == "fixed" else min(cfg.adaptive_range_windows)
     replay_tail = range_lookback + max(
-        cfg.spring_test_max_bars,
+        2 * cfg.spring_test_max_bars,
         cfg.sos_follow_through_max_bars + cfg.lps_max_bars_after_sos,
     ) + 2
     # Adaptive range IDs are anchored by the first qualifying observation.
@@ -143,10 +158,11 @@ def analyze_wyckoff_v2(
     if not effective_full_replay and len(frame) > replay_tail:
         frame = frame.tail(replay_tail).reset_index(drop=True)
     range_inputs = prepare_range_inputs(frame, cfg)
-    event_horizon = max(cfg.spring_test_max_bars, cfg.sos_follow_through_max_bars + cfg.lps_max_bars_after_sos)
+    event_horizon = max(2 * cfg.spring_test_max_bars, cfg.sos_follow_through_max_bars + cfg.lps_max_bars_after_sos)
     scan_start = min_range_bars if effective_full_replay else max(min_range_bars, len(frame) - event_horizon - 1)
     events: list[WyckoffEvent] = []
     entries: list[EntrySignal] = []
+    state_transitions: list[WyckoffStateTransition] = []
     ranges = 0
     spring_trackers: dict[str, dict[str, Any]] = {}
     sos_trackers: dict[str, dict[str, Any]] = {}
@@ -159,16 +175,57 @@ def analyze_wyckoff_v2(
         "LPS_CLASSIC_CONFIRMED", "LPS_SHALLOW_CONFIRMED",
     )}
     rejection_reasons: dict[str, int] = {}
+    lps_negative_checks: list[dict[str, object]] = []
+    spring_test_checks: list[dict[str, object]] = []
     last_adaptive_scan = None
+    multi_range_statistics: dict[str, dict[str, int]] = {}
     last_range = None
+    occurred_at = ""
+    closed_lps_windows: set[str] = set()
+    ended_lps_observations: set[str] = set()
+
+    def append_event(event: WyckoffEvent) -> None:
+        events.append(event)
+        state_transitions.append(WyckoffStateTransition(
+            event.event_id, event.range_id, event.state, event.detected_at,
+            parent_event_id=event.parent_event_id,
+        ))
+
+    def update_event(event_id: str, *, transition_cause: str | None = None, **changes: Any) -> WyckoffEvent:
+        previous = next(event for event in events if event.event_id == event_id)
+        updated = _replace_event(events, event_id, **changes)
+        if updated.state != previous.state:
+            state_transitions.append(WyckoffStateTransition(
+                event_id, updated.range_id, updated.state, occurred_at,
+                parent_event_id=updated.parent_event_id, cause=transition_cause,
+            ))
+        return updated
+
+    def close_lps_window(event_id: str, *, cause: str | None = None, release_sos: bool = True) -> None:
+        # Releasing the old SOS for a new breakout is the existing horizon rule.
+        # A structural LPS failure ends its displayed observation only.
+        if release_sos:
+            closed_lps_windows.add(event_id)
+        if event_id in ended_lps_observations:
+            return
+        ended_lps_observations.add(event_id)
+        parent = sos_trackers[event_id]["event"]
+        state_transitions.append(WyckoffStateTransition(
+            event_id, parent.range_id, "LPS_OBSERVATION_ENDED", occurred_at,
+            kind="observation", cause=cause,
+        ))
 
     def reject(reason: str) -> None:
         rejection_reasons[reason] = rejection_reasons.get(reason, 0) + 1
 
     for index in range(scan_start, len(frame)):
         if cfg.range_detection_mode == "adaptive":
-            last_adaptive_scan = scan_adaptive_ranges(range_inputs, index, cfg)
+            last_adaptive_scan = (
+                range_archive.scan(range_inputs, index, cfg)
+                if range_archive is not None else scan_adaptive_ranges(range_inputs, index, cfg)
+            )
             trading_range = last_adaptive_scan.selected
+            record_range_scan(multi_range_statistics, last_adaptive_scan)
         else:
             trading_range = identify_range_before(range_inputs, index, cfg)
         if trading_range is not None:
@@ -194,37 +251,81 @@ def analyze_wyckoff_v2(
                 continue
             frozen = event.range_snapshot
             if low < tracker["spring_low"] - frozen.tolerance:
-                event = _replace_event(events, event_id, state="HARD_INVALIDATION", invalidated_at=occurred_at)
+                event = update_event(event_id, state="HARD_INVALIDATION", invalidated_at=occurred_at)
                 tracker["event"] = event
                 continue
-            if event.state == "TEST_VALID" and _expired(index, tracker["test_index"], cfg.spring_test_max_bars):
-                tracker["event"] = _replace_event(events, event_id, state="NO_FOLLOW_THROUGH")
+            if event.state in {"TEST_VALID", "SPRING_TEST_CANDIDATE"} and _expired(index, tracker["test_index"], cfg.spring_test_max_bars):
+                tracker["event"] = update_event(event_id, state="NO_FOLLOW_THROUGH", invalidated_at=occurred_at, transition_cause="timeout")
                 continue
             if event.state in {"SPRING_DETECTED", "WAIT_TEST"} and _expired(index, tracker["index"], cfg.spring_test_max_bars):
                 state = "TEST_REJECTED" if tracker.get("test_rejected") else "TEST_TIMEOUT"
-                tracker["event"] = _replace_event(events, event_id, state=state)
+                tracker["event"] = update_event(event_id, state=state, invalidated_at=occurred_at, transition_cause="timeout")
                 continue
             normal_volume = median_volume_before(frame, index, cfg.spring_test_normal_volume_window)
-            normal_volume_ok = normal_volume is not None and volume / normal_volume <= cfg.spring_test_normal_volume_ratio
-            spring_volume_ok = (
-                event.event_type == "SPRING_LOW_SUPPLY" or volume < tracker["spring_volume"]
+            confirm_normal_volume = (
+                normal_volume if cfg.demand_confirm_volume_window == cfg.spring_test_normal_volume_window
+                else median_volume_before(frame, index, cfg.demand_confirm_volume_window)
             )
+            demand_ok = (
+                close > _open
+                and clv(_open, high, low, close) >= cfg.demand_confirm_min_clv
+                and confirm_normal_volume is not None
+                and volume >= confirm_normal_volume
+            )
+            # A weak close can still identify a supply-test area.  It becomes
+            # an entry only on a later demand bar, without undercutting its low.
+            if event.state == "SPRING_TEST_CANDIDATE":
+                if low < tracker["test_low"]:
+                    event = update_event(event_id, state="WAIT_TEST")
+                    tracker["event"] = event
+                    for key in ("test_index", "test_high", "test_low"):
+                        tracker.pop(key, None)
+                else:
+                    test_high = float(numeric(frame.iloc[tracker["test_index"]:index], "high").max())
+                    if demand_ok and close > test_high:
+                        event = update_event(event_id, state="SPRING_CONFIRMED", confirmed_at=occurred_at,
+                            research={**event.research, "confirmation_path": "test_rebound"},
+                        )
+                        tracker["event"] = event
+                        entries.append(entry_from_event(
+                            event, entry_type="spring_test_confirmed", occurred_at=occurred_at,
+                            price=close, invalidation=tracker["spring_low"] - frozen.tolerance,
+                            reason="Spring 缩量回测候选守住低点后，需求 K 线收盘突破回测结构高点",
+                        ))
+                        continue
+            if (
+                event.state in {"SPRING_DETECTED", "WAIT_TEST"}
+                and event.event_type == "SPRING_LOW_SUPPLY"
+                and event.test_candidate_at is None
+                and event.tested_at is None
+                and low >= tracker["spring_low"]
+                and demand_ok
+                and close > tracker["spring_high"] + cfg.demand_confirm_atr_buffer * atr
+            ):
+                event = update_event(event_id, state="SPRING_CONFIRMED", confirmed_at=occurred_at,
+                    research={**event.research, "confirmation_path": "direct"},
+                )
+                tracker["event"] = event
+                entries.append(entry_from_event(
+                    event, entry_type="spring_direct_confirmed", occurred_at=occurred_at,
+                    price=close, invalidation=tracker["spring_low"] - frozen.tolerance,
+                    reason="低供应 Spring 后未回测，需求 K 线直接突破 Spring 高点及 ATR 缓冲",
+                ))
+                continue
             distance_to_support_atr = abs(low - frozen.support) / frozen.atr
-            test_ok = (
-                low >= tracker["spring_low"] - frozen.tolerance
-                and normal_volume_ok
-                and spring_volume_ok
-                and spread <= tracker["spring_spread"] * cfg.spring_test_spread_ratio_max
-                and close >= frozen.support
-                and clv(_open, high, low, close) >= cfg.spring_test_min_clv
-                and distance_to_support_atr <= cfg.spring_test_max_distance_atr
-            )
+            test_ok = False
+            test_evidence = {}
+            if event.state in {"SPRING_DETECTED", "WAIT_TEST", "SPRING_TEST_CANDIDATE"}:
+                test_evidence = evaluate_spring_test(
+                    frame, index, spring_index=tracker["index"], trading_range=frozen,
+                    previous_atr=float(range_inputs.atr[index - 1]), cfg=cfg,
+                )
+                spring_test_checks.append({"event_id": event_id, "date": occurred_at, **test_evidence})
+                test_ok = bool(test_evidence["valid"])
             test_probe = low >= tracker["spring_low"] - frozen.tolerance and distance_to_support_atr <= cfg.spring_test_max_distance_atr
             if event.state in {"SPRING_DETECTED", "WAIT_TEST"} and test_probe and not test_ok:
                 tracker["test_rejected"] = True
-                tracker["event"] = _replace_event(
-                    events,
-                    event_id,
+                tracker["event"] = update_event(event_id,
                     research={
                         **event.research,
                         **test_snapshot(
@@ -233,33 +334,34 @@ def analyze_wyckoff_v2(
                             spring_index=tracker["index"],
                             spring_low=tracker["spring_low"],
                             trading_range=frozen,
-                            atr=atr,
+                            atr=frozen.atr,
                         ),
+                        "test_volume_ratio_vs_normal": test_evidence.get("rvol20"),
+                        "test_evidence": test_evidence,
                     },
                 )
-            if event.state in {"SPRING_DETECTED", "WAIT_TEST"} and test_ok:
+            if event.state in {"SPRING_DETECTED", "WAIT_TEST", "SPRING_TEST_CANDIDATE"} and test_ok:
                 test_research = test_snapshot(
                     frame,
                     index,
                     spring_index=tracker["index"],
                     spring_low=tracker["spring_low"],
                     trading_range=frozen,
-                    atr=atr,
+                    atr=frozen.atr,
                 )
-                event = _replace_event(
-                    events,
-                    event_id,
+                test_research["test_volume_ratio_vs_normal"] = test_evidence["rvol20"]
+                event = update_event(event_id,
                     state="TEST_VALID",
-                    confirmed_at=occurred_at,
+                    tested_at=occurred_at,
                     metrics={
                         **event.metrics,
-                        "test_volume_to_normal": volume / float(normal_volume),
+                        "test_volume_to_normal": test_evidence["rvol20"],
                         "test_volume_to_spring": volume / tracker["spring_volume"],
                         "test_distance_to_support_atr": distance_to_support_atr,
                     },
-                    research={**event.research, **test_research},
+                    research={**event.research, **test_research, "test_evidence": test_evidence},
                 )
-                tracker.update(event=event, test_high=high, test_index=index)
+                tracker.update(event=event, test_high=high, test_low=low, test_index=index)
                 entries.append(
                     entry_from_event(
                         event,
@@ -267,7 +369,7 @@ def analyze_wyckoff_v2(
                         occurred_at=occurred_at,
                         price=close,
                         invalidation=tracker["spring_low"] - frozen.tolerance,
-                        reason="Spring Test 在冻结支撑附近缩量、缩幅且收盘位置未破坏供应测试",
+                        reason="Spring Test 在冻结支撑区域缩量缩幅，守住 Spring 低点且无负面量价证据",
                     )
                 )
             elif event.state == "TEST_VALID" and close > float(tracker["test_high"]):
@@ -287,7 +389,7 @@ def analyze_wyckoff_v2(
                     ),
                     "SPRING_CONFIRM_SWING_HIGH": close > swing_high,
                 }
-                event = _replace_event(events, event_id, state="SPRING_CONFIRMED", confirmed_at=occurred_at)
+                event = update_event(event_id, state="SPRING_CONFIRMED", confirmed_at=occurred_at)
                 tracker["event"] = event
                 entries.append(
                     entry_from_event(
@@ -322,13 +424,13 @@ def analyze_wyckoff_v2(
                         )
                     )
             elif event.state == "SPRING_DETECTED":
-                tracker["event"] = _replace_event(events, event_id, state="WAIT_TEST")
+                tracker["event"] = update_event(event_id, state="WAIT_TEST")
 
         # SOS must receive one subsequent closed-bar follow-through before it
         # becomes eligible as a parent of an LPS chain.
         for event_id, tracker in list(sos_trackers.items()):
             event = tracker["event"]
-            if index <= tracker["index"]:
+            if index <= tracker["index"] or event.state == "SOS_FAILED":
                 continue
             frozen = event.range_snapshot
             if event.state == "SOS_CONFIRMED":
@@ -344,25 +446,27 @@ def analyze_wyckoff_v2(
                         "sos_min_close_distance_atr": min((value - frozen.creek) / frozen.atr for value in tracker.get("closes", [close])),
                         "sos_back_in_range": any(value < frozen.creek for value in tracker.get("closes", [close])),
                     }
-                    tracker["event"] = _replace_event(events, event_id, research=research)
+                    tracker["event"] = update_event(event_id, research=research)
                 continue
             if close < frozen.creek - frozen.tolerance:
-                tracker["event"] = _replace_event(events, event_id, state="SOS_FAILED", invalidated_at=occurred_at)
+                tracker["event"] = update_event(event_id, state="SOS_FAILED", invalidated_at=occurred_at)
                 reject("SOS_BACK_IN_RANGE")
             elif close >= frozen.creek:
                 funnel["SOS_HELD"] += 1
                 funnel["SOS_CONFIRMED"] += 1
                 retention = (close - frozen.creek) / max(float(tracker["sos_close"]) - frozen.creek, 1e-9)
-                tracker["event"] = _replace_event(
-                    events,
-                    event_id,
+                tracker["event"] = update_event(event_id,
                     state="SOS_CONFIRMED",
                     confirmed_at=occurred_at,
                     research={**event.research, "sos_retention_1": retention, "sos_held": True},
                 )
                 tracker["confirmed_index"] = index
+                state_transitions.append(WyckoffStateTransition(
+                    event_id, frozen.range_id, "LPS_OBSERVATION", occurred_at,
+                    kind="observation",
+                ))
             elif _expired(index, tracker["index"], cfg.sos_follow_through_max_bars):
-                tracker["event"] = _replace_event(events, event_id, state="SOS_FAILED", invalidated_at=occurred_at)
+                tracker["event"] = update_event(event_id, state="SOS_FAILED", invalidated_at=occurred_at, transition_cause="timeout")
                 reject("SOS_NOT_HELD")
 
         # LPS is impossible without a confirmed, frozen SOS parent.  A single
@@ -373,22 +477,36 @@ def analyze_wyckoff_v2(
             if parent.state != "SOS_CONFIRMED" or index <= sos_tracker.get("confirmed_index", sos_tracker["index"]):
                 continue
             if _expired(index, sos_tracker["index"], cfg.lps_max_bars_after_sos):
+                close_lps_window(sos_id, cause="timeout")
                 if sos_id not in lps_trackers:
                     reject("NO_PULLBACK")
                     lps_trackers[sos_id] = {"expired": True}
                 elif "event" in lps_trackers[sos_id] and not is_terminal(lps_trackers[sos_id]["event"].state):
                     reject("NO_DEMAND_CONFIRMATION")
-                    lps_trackers[sos_id]["event"] = _replace_event(
-                        events,
-                        lps_trackers[sos_id]["event"].event_id,
+                    lps_trackers[sos_id]["event"] = update_event(lps_trackers[sos_id]["event"].event_id,
                         state="LPS_FAILED",
-                        invalidated_at=occurred_at,
+                        invalidated_at=occurred_at, transition_cause="timeout",
                     )
                 continue
             frozen = parent.range_snapshot
             tracker = lps_trackers.get(sos_id)
             if tracker is None:
+                invalidation = frozen.creek - cfg.lps_close_below_creek_atr * atr
+                if close < invalidation or (frozen.creek - low) / atr > cfg.lps_pullback_depth_atr_max:
+                    reject("CREEK_INVALIDATED")
+                    lps_trackers[sos_id] = {"failed": True}
+                    continue
                 if low <= frozen.creek + cfg.lps_pullback_distance_atr * atr:
+                    if cfg.lps_negative_filter_enabled:
+                        evidence = evaluate_lps_rejection(frame, index, float(range_inputs.atr[index - 1]), cfg)
+                        if evidence["reasons"] or evidence["missing_metrics"]:
+                            lps_negative_checks.append({
+                                "symbol": symbol, "date": occurred_at, **evidence,
+                            })
+                        if evidence["reasons"]:
+                            for reason in evidence["reasons"]:
+                                reject(str(reason))
+                            continue
                     event = _event(
                         symbol,
                         "LPS",
@@ -396,19 +514,21 @@ def analyze_wyckoff_v2(
                         occurred_at,
                         frozen,
                         parent_event_id=parent.event_id,
-                        invalidation=frozen.creek - cfg.lps_close_below_creek_atr * atr,
+                        invalidation=invalidation,
                         reason="已确认 SOS 后首次回到冻结 Creek 附近，等待供应测试和转强",
                     )
-                    events.append(event)
+                    append_event(event)
                     tracker = {"event": event, "index": index, "sos_volume": sos_tracker["volume"]}
                     lps_trackers[sos_id] = tracker
                     funnel["LPS_CLASSIC_CANDIDATE"] += 1
+                continue
+            if tracker.get("failed"):
                 continue
             event = tracker["event"]
             if is_terminal(event.state):
                 continue
             if close < float(event.invalidation or frozen.creek):
-                tracker["event"] = _replace_event(events, event.event_id, state="LPS_FAILED", invalidated_at=occurred_at)
+                tracker["event"] = update_event(event.event_id, state="LPS_FAILED", invalidated_at=occurred_at)
                 reject("CREEK_INVALIDATED")
                 continue
             start = tracker["index"]
@@ -419,7 +539,7 @@ def analyze_wyckoff_v2(
             normal_volume = median_volume_before(frame, index, cfg.lps_normal_volume_window)
             volume_to_normal = float(pullback_volumes.median()) / float(normal_volume) if normal_volume else None
             if pullback_depth > cfg.lps_pullback_depth_atr_max:
-                tracker["event"] = _replace_event(events, event.event_id, state="LPS_FAILED", invalidated_at=occurred_at)
+                tracker["event"] = update_event(event.event_id, state="LPS_FAILED", invalidated_at=occurred_at)
                 reject("CLASSIC_PULLBACK_TOO_DEEP")
                 continue
             if (
@@ -428,9 +548,7 @@ def analyze_wyckoff_v2(
                 and volume_to_normal <= cfg.lps_volume_to_normal_max
                 and event.state == "LPS_CANDIDATE"
             ):
-                event = _replace_event(
-                    events,
-                    event.event_id,
+                event = update_event(event.event_id,
                     state="SUPPLY_TEST",
                     metrics={
                         "pullback_depth_atr": pullback_depth,
@@ -446,7 +564,7 @@ def analyze_wyckoff_v2(
                 reject("VOLUME_NOT_CONTRACTED_VS_NORMAL")
             previous_highs = numeric(frame.iloc[max(start, index - cfg.lps_turning_lookback) : index], "high")
             if event.state == "SUPPLY_TEST" and not previous_highs.empty and close > float(previous_highs.max()):
-                event = _replace_event(events, event.event_id, state="LPS_CONFIRMED", confirmed_at=occurred_at)
+                event = update_event(event.event_id, state="LPS_CONFIRMED", confirmed_at=occurred_at)
                 tracker["event"] = event
                 entries.append(
                     entry_from_event(
@@ -506,6 +624,10 @@ def analyze_wyckoff_v2(
             if parent.state != "SOS_CONFIRMED" or index <= sos_tracker.get("confirmed_index", sos_tracker["index"]):
                 continue
             if _expired(index, sos_tracker["index"], cfg.lps_max_bars_after_sos):
+                tracker = shallow_lps_trackers.get(sos_id)
+                if tracker and "event" in tracker and not is_terminal(tracker["event"].state):
+                    tracker["event"] = update_event(tracker["event"].event_id, state="LPS_FAILED", invalidated_at=occurred_at, transition_cause="timeout",
+                    )
                 continue
             frozen = parent.range_snapshot
             tracker = shallow_lps_trackers.setdefault(
@@ -516,6 +638,9 @@ def analyze_wyckoff_v2(
                 continue
             if low < frozen.creek:
                 tracker["failed"] = True
+                if "event" in tracker and not is_terminal(tracker["event"].state):
+                    tracker["event"] = update_event(tracker["event"].event_id, state="LPS_FAILED", invalidated_at=occurred_at,
+                    )
                 reject("SOS_BACK_IN_RANGE")
                 continue
             tracker["peak_high"] = max(float(tracker["peak_high"]), high)
@@ -537,7 +662,7 @@ def analyze_wyckoff_v2(
                         reason="SOS 后未回到旧区间的浅回撤，等待缩量与需求确认",
                         research={"sos_impulse_atr": impulse / atr, "pullback_retracement_ratio": retracement},
                     )
-                    events.append(event)
+                    append_event(event)
                     tracker.update(event=event, index=index)
                     funnel["LPS_SHALLOW_CANDIDATE"] += 1
                 elif retracement > cfg.lps_shallow_retracement_max:
@@ -559,9 +684,7 @@ def analyze_wyckoff_v2(
                 continue
             previous_highs = numeric(frame.iloc[max(start, index - cfg.lps_turning_lookback) : index], "high")
             if not previous_highs.empty and close > float(previous_highs.max()):
-                event = _replace_event(
-                    events,
-                    event.event_id,
+                event = update_event(event.event_id,
                     state="LPS_SHALLOW_CONFIRMED",
                     confirmed_at=occurred_at,
                     research={**event.research, "volume_to_sos": volume_to_sos, "volume_to_normal": volume_to_normal},
@@ -579,6 +702,25 @@ def analyze_wyckoff_v2(
                 )
                 funnel["LPS_SHALLOW_CONFIRMED"] += 1
 
+        # The parent observation has no remaining path once both independent
+        # LPS variants have failed.  Keep its historical window from appearing
+        # active on the next bar; candidate/confirmation rules are unchanged.
+        for sos_id, sos_tracker in sos_trackers.items():
+            if sos_id in ended_lps_observations or sos_tracker["event"].state != "SOS_CONFIRMED":
+                continue
+            classic = lps_trackers.get(sos_id)
+            shallow = shallow_lps_trackers.get(sos_id)
+            if classic is None or shallow is None:
+                continue
+            classic_failed = classic.get("failed") or (
+                "event" in classic and classic["event"].state == "LPS_FAILED"
+            )
+            shallow_failed = shallow.get("failed") or (
+                "event" in shallow and shallow["event"].state == "LPS_FAILED"
+            )
+            if classic_failed and shallow_failed:
+                close_lps_window(sos_id, cause="invalidation", release_sos=False)
+
         # New events are evaluated after updates, so they cannot confirm or
         # invalidate themselves on their own bar.
         if trading_range is None:
@@ -587,7 +729,7 @@ def analyze_wyckoff_v2(
         active_spring_in_range = any(
             tracker_event.event_type.startswith("SPRING_")
             and tracker_event.range_id == trading_range.range_id
-            and not is_terminal(tracker_event.state)
+            and (not is_terminal(tracker_event.state) or tracker_event.confirmed_at == occurred_at)
             for tracker in spring_trackers.values()
             for tracker_event in [tracker["event"]]
         )
@@ -603,29 +745,40 @@ def analyze_wyckoff_v2(
                 reason="刺穿支撑后收回，穿透幅度与收盘位置满足 Spring 候选条件",
                 metrics=metrics,
                 research=spring_snapshot(frame, index, trading_range, atr),
+                range_diagnostics=multi_range_diagnostics(
+                    last_adaptive_scan, as_of=occurred_at, close=close, low=low,
+                ) if last_adaptive_scan is not None else None,
             )
-            events.append(event)
+            append_event(event)
             spring_trackers[event.event_id] = {
                 "event": event,
                 "index": index,
                 "spring_low": low,
+                "spring_high": high,
                 "spring_volume": volume,
                 "spring_spread": spread,
                 "test_rejected": False,
             }
-            entries.append(
-                entry_from_event(
+            if event_type == "SPRING_LOW_SUPPLY":
+                entries.append(entry_from_event(
                     event,
                     entry_type="spring_aggressive",
                     occurred_at=occurred_at,
                     price=close,
                     invalidation=low - trading_range.tolerance,
-                    reason="Spring 当日收回支撑；仅适用于激进、较小仓位的介入策略",
-                )
-            )
+                    reason="低供应 Spring 当日收回支撑；属于激进入场观察",
+                ))
 
         sos = sos_candidate(frame, index, trading_range, atr, cfg)
-        if sos is not None:
+        active_sos_in_range = any(
+            tracker["event"].range_id == trading_range.range_id
+            and (
+                tracker["event"].state == "SOS_DETECTED"
+                or (tracker["event"].state == "SOS_CONFIRMED" and event_id not in closed_lps_windows)
+            )
+            for event_id, tracker in sos_trackers.items()
+        )
+        if sos is not None and not active_sos_in_range:
             event = _event(
                 symbol,
                 "SOS",
@@ -635,15 +788,18 @@ def analyze_wyckoff_v2(
                 invalidation=trading_range.creek - trading_range.tolerance,
                 reason="真实穿越冻结 Creek，价格推进、收盘位置和自身历史量能均达标",
                 metrics=sos,
+                range_diagnostics=multi_range_diagnostics(
+                    last_adaptive_scan, as_of=occurred_at, close=close, low=low,
+                ) if last_adaptive_scan is not None else None,
             )
-            events.append(event)
+            append_event(event)
             sos_trackers[event.event_id] = {"event": event, "index": index, "volume": volume, "sos_close": close, "sos_high": high, "closes": [close]}
             funnel["SOS_DETECTED"] += 1
 
         evr = evr_candidate(frame, index, trading_range, atr, cfg)
         if evr is not None:
             event_type, metrics = evr
-            events.append(
+            append_event(
                 _event(
                     symbol,
                     event_type,
@@ -662,13 +818,22 @@ def analyze_wyckoff_v2(
         funnel=funnel,
         rejection_reasons=rejection_reasons,
     )
+    if cfg.lps_negative_filter_enabled:
+        diagnostics["lps_negative_checks"] = lps_negative_checks
+    diagnostics["spring_test_checks"] = spring_test_checks
     if cfg.range_detection_mode == "adaptive" and last_adaptive_scan is not None:
         diagnostics["range_detection_mode"] = "adaptive"
         diagnostics["range_candidates"] = [asdict(candidate) for candidate in last_adaptive_scan.candidates]
         diagnostics["selected_range"] = asdict(last_range) if last_range is not None else None
+        diagnostics["multi_range"] = multi_range_diagnostics(
+            last_adaptive_scan, as_of=occurred_at,
+            close=float(frame["close"].iloc[-1]), low=float(frame["low"].iloc[-1]),
+        )
+        diagnostics["multi_range_statistics"] = multi_range_statistics
     return WyckoffV2Analysis(
         symbol=symbol,
         events=tuple(events),
         entries=tuple(entries),
         diagnostics=diagnostics,
+        state_transitions=tuple(state_transitions),
     )

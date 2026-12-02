@@ -7,12 +7,15 @@ const ENTRIES = [
   ['spring_aggressive', 'Aggressive Spring'],
   ['spring_standard', 'Standard Spring'],
   ['spring_conservative', 'Conservative Spring'],
+  ['spring_test_confirmed', 'Spring 回测后转强'],
+  ['spring_direct_confirmed', '低量 Spring 直接转强'],
   ['lps_classic_standard', 'Classic LPS'],
   ['lps_shallow_standard', 'Shallow LPS'],
 ] as const
 
 const EXPERIMENTS = [
   ['SPRING_BASE', 'Spring baseline'], ['SPRING_TEST_VALID', 'Supply Test'],
+  ['SPRING_TEST_REBOUND', 'Spring 回测后转强'], ['SPRING_DIRECT_CONFIRM', '低量 Spring 直接转强'],
   ['SPRING_CONFIRM_BASE', 'Demand base'], ['SPRING_CONFIRM_ATR', 'Demand + ATR'],
   ['SPRING_CONFIRM_CLV', 'Demand + CLV'], ['SPRING_CONFIRM_VOLUME', 'Demand + Volume'],
   ['SPRING_CONFIRM_CLV_VOLUME', 'Demand + CLV + Volume'], ['SPRING_CONFIRM_SWING_HIGH', 'Demand + Swing High'],

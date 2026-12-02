@@ -878,10 +878,35 @@ def _run_tracked(fn, job_label: str) -> bool:
     return succeeded
 
 
-def _scheduled_pipeline_task(pipeline_fn) -> None:
-    """Run weekly mining only after the tracked daily pipeline has fully succeeded."""
+def _run_scheduled_wyckoff(repo: KlineRepository) -> None:
+    """Run the existing daily strategy entry after today's market data is ready."""
+    from types import SimpleNamespace
+
+    from app.api import screener
+    from app.market_time import cn_today
+
+    app_state = _get_app_state()
+    engine = getattr(app_state, "strategy_engine", None) if app_state else None
+    as_of = repo.latest_enriched_date()
+    if engine is None or not engine.has("wyckoff_funnel") or as_of != cn_today():
+        return
+    request = SimpleNamespace(app=SimpleNamespace(state=app_state))
+    screener.run_all(request, {
+        "as_of": as_of.isoformat(), "strategy_ids": ["wyckoff_funnel"],
+        "asset_type": "stock", "timeframe": "1d", "summary_only": True,
+        "force_recompute": True,
+    })
+
+
+def _scheduled_pipeline_task(pipeline_fn, repo: KlineRepository | None = None) -> None:
+    """Run downstream daily work only after the tracked pipeline has succeeded."""
     if not _run_tracked(pipeline_fn, "daily_pipeline"):
         return
+    if repo is not None:
+        try:
+            _run_scheduled_wyckoff(repo)
+        except Exception:
+            logger.exception("scheduled Wyckoff run failed; daily pipeline remains succeeded")
     try:
         from app.services.mining_schedule import run_weekly_mining
 
@@ -1150,7 +1175,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         return result
 
     scheduler.add_job(
-        lambda: _scheduled_pipeline_task(_pipeline_then_refresh),
+        lambda: _scheduled_pipeline_task(_pipeline_then_refresh, repo),
         trigger=CronTrigger(day_of_week="mon-fri",
                             hour=sched["hour"], minute=sched["minute"],
                             timezone="Asia/Shanghai"),

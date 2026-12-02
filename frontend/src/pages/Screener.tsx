@@ -200,6 +200,8 @@ export function Screener() {
 
   // 各策略命中数 (进入页面自动跑)
   const [hitCounts, setHitCounts] = useState<Record<string, number>>({})
+  const [runAllStartedAt, setRunAllStartedAt] = useState<number | null>(null)
+  const [singleRunStartedAt, setSingleRunStartedAt] = useState<number | null>(null)
   // 各策略失效数 (今日曾命中 - 当前命中)
   const [expiredCounts, setExpiredCounts] = useState<Record<string, number>>({})
   // 各策略显示上限 (null = 全部)
@@ -347,6 +349,7 @@ export function Screener() {
         assetType,
         forceRecompute,
       ),
+    onMutate: () => setRunAllStartedAt(performance.now()),
     onSuccess: (data) => {
       if (data.as_of) setAsOf(data.as_of)
       const counts: Record<string, number> = {}
@@ -355,7 +358,12 @@ export function Screener() {
       }
       setHitCounts(prev => ({ ...prev, ...counts }))
       qc.invalidateQueries({ queryKey: ['screener-cached'] })
+      if (data.results[WYCKOFF_FUNNEL_ID]) {
+        qc.invalidateQueries({ queryKey: QK.wyckoffCharts })
+        qc.invalidateQueries({ queryKey: QK.wyckoffWatchlist })
+      }
     },
+    onSettled: () => setRunAllStartedAt(null),
   })
 
   const missingStrategyIds = useMemo(
@@ -600,13 +608,19 @@ export function Screener() {
   const run = useMutation({
     mutationFn: ({ id, date, timeframe: tf, forceRecompute = false }: { id: string; date: string; timeframe: '1d' | '1m'; forceRecompute?: boolean }) =>
       api.screenerRunPreset(id, undefined, date || undefined, extColumnsParam || undefined, assetType, tf, forceRecompute),
+    onMutate: () => setSingleRunStartedAt(performance.now()),
     onSuccess: (data, vars) => {
       setResult(data)
       // 同步更新卡片上的命中数
       setHitCounts(prev => ({ ...prev, [vars.id]: data.total }))
       // 单策略重跑后刷新摘要和当前按需明细，避免参数保存后回退到旧缓存。
       qc.invalidateQueries({ queryKey: ['screener-cached'] })
+      if (vars.id === WYCKOFF_FUNNEL_ID) {
+        qc.invalidateQueries({ queryKey: QK.wyckoffCharts })
+        qc.invalidateQueries({ queryKey: QK.wyckoffWatchlist })
+      }
     },
+    onSettled: () => setSingleRunStartedAt(null),
   })
 
   // Result caches created before the strict CZSC event-identity rule may carry
@@ -906,6 +920,15 @@ export function Screener() {
             {displayPool.map(id => {
               const s = strategyMap.get(id)
               if (!s) return null
+              const batchLoading = runAll.isPending && (runAll.variables?.strategyIds ?? dailyPoolIds).includes(id)
+              const singleLoading = run.isPending && run.variables?.id === id
+              const elapsedMs = result?.strategy === id && result.as_of === asOf && result.elapsed_ms > 0
+                ? result.elapsed_ms
+                : runAll.data?.as_of === asOf && runAll.data.results[id]?.elapsed_ms
+                  ? runAll.data.results[id].elapsed_ms
+                  : summaryQuery.data?.results[id]?.as_of === asOf
+                    ? summaryQuery.data.results[id].elapsed_ms
+                    : undefined
               return (
                 <StrategyCard
                   key={s.id}
@@ -915,7 +938,9 @@ export function Screener() {
                   active={activeStrategy === s.id}
                   count={hitCounts[id]}
                   expiredCount={expiredCounts[id]}
-                  loading={runAll.isPending}
+                  loading={batchLoading || singleLoading}
+                  loadingStartedAt={singleLoading ? singleRunStartedAt : runAllStartedAt}
+                  elapsedMs={elapsedMs}
                   cardSize={cardSize}
                   onRun={() => handleRun(s)}
                   disabled={run.isPending && activeStrategy === s.id}

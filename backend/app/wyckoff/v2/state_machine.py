@@ -9,6 +9,7 @@ TERMINAL_STATES = frozenset({
     "SOS_CONFIRMED",
     "SOS_FAILED",
     "LPS_CONFIRMED",
+    "LPS_SHALLOW_CONFIRMED",
     "LPS_FAILED",
 })
 

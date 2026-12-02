@@ -11,6 +11,7 @@ from app.wyckoff.v2 import (
     run_parameter_grid,
 )
 from app.wyckoff.v2.backtest import _outcome
+from app.wyckoff.v2.research_service import WyckoffV2ResearchService
 
 
 def _range_frame() -> pd.DataFrame:
@@ -41,8 +42,8 @@ def _append(frame: pd.DataFrame, *, open_: float, high: float, low: float, close
 
 def _frame_with_mature_spring_entry() -> pd.DataFrame:
     frame = _range_frame()
-    frame = _append(frame, open_=10.25, high=10.70, low=9.65, close=10.50, volume=1_000.0)
-    frame = _append(frame, open_=10.20, high=10.70, low=9.98, close=10.48, volume=500.0)
+    frame = _append(frame, open_=10.25, high=10.70, low=9.65, close=10.50, volume=600.0)
+    frame = _append(frame, open_=10.20, high=10.50, low=9.98, close=10.48, volume=500.0)
     frame = _append(frame, open_=10.55, high=10.95, low=10.45, close=10.85, volume=900.0)
     frame = _append(frame, open_=10.88, high=11.20, low=10.80, close=11.10, volume=950.0)
     frame = _append(frame, open_=11.12, high=11.50, low=11.00, close=11.40, volume=1_000.0)
@@ -129,6 +130,15 @@ def test_parameter_grid_only_accepts_explicit_v2_research_parameters() -> None:
 
     assert [item["parameters"]["spring_test_normal_volume_ratio"] for item in reports] == [0.7, 0.8]
     assert all(item["report"]["mode"] == "research_only" for item in reports)
+
+
+def test_research_request_accepts_new_spring_confirmations_and_variants() -> None:
+    normalized = WyckoffV2ResearchService._canonical_request({
+        "start_date": "2026-01-01", "end_date": "2026-11-27",
+        "entries": ["spring_test_confirmed", "spring_direct_confirmed"],
+        "experiment_variants": ["SPRING_TEST_REBOUND", "SPRING_DIRECT_CONFIRM"],
+    })
+    assert normalized["entries"] == ["spring_direct_confirmed", "spring_test_confirmed"]
 
 
 def test_experiment_matrix_returns_funnel_and_failure_profiles() -> None:

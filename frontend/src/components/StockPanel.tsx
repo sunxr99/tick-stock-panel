@@ -8,6 +8,9 @@ import { StockDailyKChart, getDefaultRange, toOHLC } from '@/components/StockDai
 import { StockIntradayChart } from '@/components/StockIntradayChart'
 import { financialMetricsQueryOptions, useFinancialMetrics } from '@/lib/useFinancials'
 import { useCapabilities } from '@/lib/useSharedQueries'
+import { QK } from '@/lib/queryKeys'
+import { wyckoffCandidateRangeLines, wyckoffMultiRangeContext, wyckoffEventMarkers, wyckoffFrozenRangeLines, wyckoffTimelineNodes, type WyckoffNode } from '@/lib/wyckoffChart'
+import { WyckoffDiagnostics } from '@/components/WyckoffDiagnostics'
 import type { ChartMarker, ChartPriceLine, ChartRange } from '@/components/EChartsCandlestick'
 import {
   loadInfoFields,
@@ -82,6 +85,11 @@ export function StockPanel({
 }: Props) {
   const [linkedPrice, setLinkedPrice] = useState<number | null>(null)
   const [selectedDate, setSelectedDate] = useState<string | null>(null)
+  const [showWyckoffMarkers, setShowWyckoffMarkers] = useState(false)
+  const [wyckoffView, setWyckoffView] = useState<'expanded' | 'collapsed' | 'hidden'>('expanded')
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
+  const [selectedWyckoff, setSelectedWyckoff] = useState<WyckoffNode | null>(null)
+  const [rangeWindows, setRangeWindows] = useState<{ context: string; windows: number[] }>({ context: '', windows: [] })
   const [volumeProfileDays, setVolumeProfileDays] = useState(5)
   const [intradayDismissed, setIntradayDismissed] = useState(false)
   const [dailyWidthPercent, setDailyWidthPercent] = useState(58)
@@ -122,82 +130,77 @@ export function StockPanel({
   const rows = useMemo(() => toOHLC(rawRows), [rawRows])
   const stockInfo = kline.data?.stock_info
   const name = kline.data?.name
+  const lastKlineDate = rows.at(-1)?.date
+  const wyckoffAsOf = lastKlineDate && lastKlineDate < dateRange.end ? lastKlineDate : dateRange.end
   const wyckoff = useQuery({
-    queryKey: ['wyckoff-chart', symbol],
-    queryFn: () => api.wyckoffChartData(symbol),
-    enabled: !!symbol,
+    queryKey: QK.wyckoffTimeline(symbol, wyckoffAsOf),
+    queryFn: () => api.wyckoffTimeline(symbol, wyckoffAsOf),
+    enabled: !!symbol && !infoBarOnly && rows.length > 0,
     retry: false,
     staleTime: 60_000,
   })
+  const wyckoffNodes = useMemo(() => wyckoffTimelineNodes(
+    wyckoff.data?.v2_events ?? [], wyckoffAsOf, wyckoff.data?.state_intervals ?? [],
+  ), [wyckoff.data, wyckoffAsOf])
+  const diagnosticDate = selectedDate && selectedDate <= wyckoffAsOf ? selectedDate : wyckoffAsOf
+  const diagnosticStart = diagnosticDate === wyckoffAsOf ? undefined : wyckoff.data?.history_start
+  const diagnostic = useQuery({
+    queryKey: QK.wyckoffTimeline(symbol, diagnosticDate, diagnosticStart),
+    queryFn: () => api.wyckoffTimeline(symbol, diagnosticDate, diagnosticStart),
+    enabled: !!symbol && diagnosticsOpen && !infoBarOnly && rows.length > 0,
+    staleTime: 60_000, retry: false,
+  })
+  const rangeContextKey = `${symbol}:${diagnosticDate}:${selectedWyckoff?.eventId ?? 'current'}`
+  const selectedRangeWindows = rangeWindows.context === rangeContextKey ? rangeWindows.windows : []
+  const toggleRangeWindow = (window: number) => setRangeWindows({
+    context: rangeContextKey,
+    windows: selectedRangeWindows.includes(window) ? selectedRangeWindows.filter(value => value !== window) : [...selectedRangeWindows, window],
+  })
+  const candidateRangeLines = wyckoffCandidateRangeLines(
+    wyckoffMultiRangeContext(diagnostic.data, selectedWyckoff?.eventId), selectedRangeWindows,
+    diagnostic.data?.as_of ?? diagnosticDate, rows[0]?.date ?? diagnosticDate,
+  )
   const wyckoffOverlay = useMemo(() => {
     const data = wyckoff.data
     if (data?.status !== 'ok') return { markers: [], lines: [] as ChartPriceLine[] }
     const asOf = String(data.as_of ?? '').slice(0, 10)
-    const range = data.trading_range
+    const range = selectedWyckoff ? null : data.trading_range
     const rangeWindowLabel = range?.selected_window ? ` · 动态${range.selected_window}日` : ''
     const legacyMarkers: ChartMarker[] = Object.entries(data.triggers ?? {})
       .filter(([, hit]) => !!hit && !!asOf)
       .map(([kind]) => ({
         date: asOf,
-        kind: kind === 'sos' ? 'buy' : 'neutral',
+        kind: 'neutral',
         above: kind === 'sos',
-        label: kind.toUpperCase(),
+        label: `研究 ${kind.toUpperCase()}`,
         color: kind === 'sos' ? '#f59e0b' : '#a78bfa',
       }))
-    const eventLabels: Record<string, string> = {
-      SOS_DETECTED: '检测',
-      SOS_CONFIRMED: '确认',
-      SOS_FAILED: '失败',
-      LPS_CANDIDATE: '候选',
-      LPS_CLASSIC_CONFIRMED: '确认',
-      LPS_SHALLOW_CANDIDATE: '浅候选',
-      LPS_SHALLOW_CONFIRMED: '浅确认',
-      SPRING_DETECTED: '检测',
-      SPRING_CONFIRMED: '确认',
-      HARD_INVALIDATION: '失效',
-      TEST_REJECTED: '测试拒绝',
-      TEST_TIMEOUT: '测试超时',
-      NO_FOLLOW_THROUGH: '未跟进',
-      OBSERVATION: '观察',
-    }
-    const eventTypeLabels: Record<string, string> = {
-      SOS: 'SOS',
-      LPS: 'LPS',
-      LPS_SHALLOW: '浅LPS',
-      EVR_BULLISH_ABSORPTION: '吸收',
-      EVR_BEARISH_DISTRIBUTION: '派发',
-    }
     const v2Markers: ChartMarker[] = (data.v2_events ?? [])
       .filter(event => !!event.detected_at)
-      .map(event => {
-        const typeLabel = eventTypeLabels[event.event_type]
-          ?? (event.event_type.startsWith('SPRING') ? 'Spring' : event.event_type)
-        const kind = event.event_type === 'SOS' || event.event_type.startsWith('SPRING') || event.event_type.startsWith('LPS')
-          ? 'buy'
-          : 'neutral'
-        return {
-          date: String(event.detected_at).slice(0, 10),
-          kind,
-          above: event.event_type === 'SOS' || event.event_type.startsWith('SPRING'),
-          label: `V2 ${typeLabel} ${eventLabels[event.state] ?? event.state}`,
-          color: event.event_type === 'SOS' ? '#f59e0b' : event.event_type.startsWith('LPS') ? '#22c55e' : '#a78bfa',
-        }
-      })
+      .flatMap(wyckoffEventMarkers)
+    const frozenLines = selectedWyckoff ? wyckoffFrozenRangeLines(
+      data.v2_events ?? [], selectedWyckoff.eventId, selectedWyckoff.date, rows[0]?.date ?? selectedWyckoff.date,
+    ) : []
     return {
       markers: [...legacyMarkers, ...v2Markers],
-      lines: range ? [
+      lines: [...(range ? [
         { value: range.resistance, label: `Wyckoff 阻力${rangeWindowLabel}`, color: '#f97316' },
-        { value: range.mid, label: `Wyckoff 中轴${rangeWindowLabel}`, color: '#a78bfa' },
         { value: range.support, label: `Wyckoff 支撑${rangeWindowLabel}`, color: '#22c55e' },
-      ] as ChartPriceLine[] : [],
+      ] as ChartPriceLine[] : []), ...frozenLines],
     }
-  }, [wyckoff.data])
+  }, [wyckoff.data, selectedWyckoff, rows])
 
   const handleDateClick = useCallback((date: string) => {
     setSelectedDate(date)
     setIntradayDismissed(false)
+    setSelectedWyckoff(null)
     onSelectDate?.(date)
   }, [onSelectDate])
+  const handleWyckoffClick = useCallback((node: WyckoffNode) => {
+    handleDateClick(node.date)
+    setSelectedWyckoff(node)
+    setDiagnosticsOpen(true)
+  }, [handleDateClick])
 
   // 邻近预取: 对切股导航的左右邻股提前拉取缓存, 切股瞬间免 loading。
   // 日K/分时预取 staleTime 30s 防来回切换重复请求; 成为当前股后 useQuery(staleTime=0) 立即后台刷新,
@@ -243,6 +246,8 @@ export function StockPanel({
     prevSymbol.current = symbol
     setSelectedDate(null)
     setLinkedPrice(null)
+    setSelectedWyckoff(null)
+    setDiagnosticsOpen(false)
   }, [symbol])
 
   // 当分时开启、无选中日期时，自动选中最新日期
@@ -287,14 +292,30 @@ export function StockPanel({
           className={resizableSplit && showSideChart ? 'min-w-0 shrink-0 max-sm:!w-full' : `${dailyKlineFlex} min-w-0`}
           style={resizableSplit && showSideChart ? { width: `${dailyWidthPercent}%` } : undefined}
         >
+        <div className="flex flex-wrap items-center gap-2 px-1 py-1 text-[11px] text-muted">
+          <button type="button" onClick={() => setWyckoffView(wyckoffView === 'expanded' ? 'collapsed' : 'expanded')}
+            aria-expanded={wyckoffView === 'expanded'} className="text-accent hover:underline">
+            {wyckoffView === 'expanded' ? '▾' : '▸'} Wyckoff 事件轨道
+          </button>
+          {wyckoffView !== 'hidden' && <button type="button" onClick={() => setWyckoffView('hidden')}>隐藏轨道</button>}
+          <label className="flex items-center gap-1"><input type="checkbox" checked={showWyckoffMarkers} onChange={e => setShowWyckoffMarkers(e.target.checked)} />主图 Wyckoff 标记</label>
+          <span>○ 检测 · ● Test · ◆ 确认 · × 失效 · ■ 观察结束</span>
+          {wyckoff.data?.status === 'ok' && !wyckoff.data.trading_range && wyckoffNodes.length > 0 &&
+            <span className="text-amber-500">当前无合格交易区间；历史事件使用检测时冻结的区间</span>}
+        </div>
         <StockDailyKChart
           symbol={symbol}
           height={height}
           className="w-full"
           dateRange={dateRange}
-          markers={[...(markers ?? []), ...wyckoffOverlay.markers]}
+          markers={markers}
+          wyckoffMarkers={showWyckoffMarkers ? wyckoffOverlay.markers : undefined}
+          wyckoffNodes={wyckoffView === 'expanded' ? wyckoffNodes : undefined}
+          wyckoffIntervals={wyckoffView === 'expanded' ? wyckoff.data?.state_intervals : undefined}
+          onWyckoffClick={handleWyckoffClick}
+          selectedEventDate={selectedWyckoff?.date}
           ranges={ranges}
-          priceLines={[...(priceLines ?? []), ...wyckoffOverlay.lines]}
+          priceLines={[...(priceLines ?? []), ...wyckoffOverlay.lines, ...candidateRangeLines]}
           showLimitMarkers={showLimitMarkers}
           showMarkerToggle={showMarkerToggle}
           linkedPrice={linkedPrice}
@@ -308,6 +329,14 @@ export function StockPanel({
           volumeProfileDays={volumeProfileDays}
           onVolumeProfileDaysChange={days => setVolumeProfileDays(days ?? 5)}
         />
+        {wyckoffView === 'expanded' && <p className="px-1 text-[10px] text-muted" role="status">
+          {wyckoff.isFetching ? 'Wyckoff 历史事件加载中…' : wyckoff.isError ? 'Wyckoff 历史事件加载失败，可重新打开详情重试。' : wyckoffNodes.length === 0 ? '截至当前日期无 Spring / SOS / LPS 事件。' : '点击节点查看当日诊断；同日聚合节点可在诊断中逐项查看。'}
+          {' '}色带按实际历史状态转换绘制。
+        </p>}
+        <WyckoffDiagnostics open={diagnosticsOpen} onToggle={() => setDiagnosticsOpen(open => !open)}
+          date={diagnosticDate} selectedNode={selectedWyckoff} data={diagnostic.data}
+          loading={diagnostic.isFetching} error={diagnostic.isError}
+          selectedWindows={selectedRangeWindows} onToggleWindow={toggleRangeWindow} />
         </div>
 
         {showSideChart && resizableSplit && (

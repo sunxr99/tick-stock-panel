@@ -26,6 +26,7 @@ def test_cached_summary_omits_rows_and_counts_realtime_expirations(monkeypatch, 
             "strategy_a": {
                 "as_of": "2026-07-20",
                 "total": 2,
+                "elapsed_ms": 1234.5,
                 "rows": [{"symbol": "000001.SZ"}, {"symbol": "000002.SZ"}],
             },
         },
@@ -52,6 +53,9 @@ def test_cached_summary_omits_rows_and_counts_realtime_expirations(monkeypatch, 
     assert payload["today_ever_counts"] == {"strategy_a": 4}
     assert "rows" not in payload["results"]["strategy_a"]
 
+    persisted = screener_api.get_cached_summary(_request(tmp_path))
+    assert persisted["results"]["strategy_a"]["elapsed_ms"] == 1234.5
+
 
 def test_cached_result_returns_only_requested_rows_with_ext_and_strategy_membership(monkeypatch, tmp_path):
     cached = {
@@ -60,6 +64,7 @@ def test_cached_result_returns_only_requested_rows_with_ext_and_strategy_members
             "strategy_a": {
                 "as_of": "2026-07-20",
                 "total": 1,
+                "elapsed_ms": 2345.0,
                 "rows": [{"symbol": "000001.SZ"}],
             },
             "strategy_b": {
@@ -90,6 +95,7 @@ def test_cached_result_returns_only_requested_rows_with_ext_and_strategy_members
     )
 
     assert payload["result"]["strategy"] == "strategy_a"
+    assert payload["result"]["elapsed_ms"] == 2345.0
     assert payload["result"]["rows"] == [{"symbol": "000001.SZ", "concept.concept": "银行"}]
     assert payload["today_ever_rows"]["000002.SZ"]["concept.concept"] == "科技"
     assert payload["strategy_ids_by_symbol"] == {"000001.SZ": ["strategy_a", "strategy_b"]}

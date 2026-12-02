@@ -259,6 +259,26 @@ export interface WatchlistEntry {
   group_ids?: string[]
 }
 
+export interface WyckoffWatchlistRow {
+  stock_code: string
+  stock_name: string
+  added_date: string
+  initial_signal: string
+  latest_signal: string
+  latest_signal_date: string
+  signal_price: number | null
+  event_id: string
+  last_check_date: string
+  status: 'active' | 'removed'
+  exit_reason: string | null
+  observed_trading_days: number | null
+  current_price: number | null
+  change_pct: number | null
+  signal_return_pct: number | null
+  latest_detection: Array<{ event_id: string; event_type: string; state: string }>
+  latest_active_event: { event_id: string; event_type: string; state: string; detected_at: string; reason?: string } | null
+}
+
 export type WatchlistGroupColor =
   | 'sky'
   | 'blue'
@@ -386,6 +406,7 @@ export interface ScreenerResult {
 export interface ScreenerResultSummary {
   total: number
   as_of: string
+  elapsed_ms?: number
   archive?: { status: 'hit' | 'computed'; path: string }
 }
 
@@ -1563,10 +1584,72 @@ export interface MiningScheduleConfig {
 
 export type ResearchCandidateKind = 'factor' | 'strategy'
 
+export interface WyckoffStateInterval {
+  event_id: string
+  parent_event_id?: string | null
+  range_id: string
+  event_type: string
+  kind: 'event' | 'observation'
+  state: string
+  cause?: string | null
+  track: 'Spring' | 'SOS/LPS'
+  start_at: string
+  end_at: string
+  ongoing: boolean
+}
+
+export interface WyckoffRangeCandidate {
+  window: number
+  window_start: string
+  window_end: string
+  support: number
+  creek: number
+  quality: number
+  width_atr: number
+  support_tests: number
+  resistance_tests: number
+  inside_ratio: number
+  boundary_source: string
+  is_primary: boolean
+  creek_distance_atr: number
+  support_distance_atr: number
+  creek_distance_band: string
+  support_distance_band: string
+}
+
+export interface WyckoffMultiRange {
+  as_of?: string
+  reference_atr?: number
+  reference_atr_date?: string
+  primary_window?: number
+  close?: number
+  low?: number
+  ranges?: WyckoffRangeCandidate[]
+  sos?: {
+    longer_above_primary_windows: number[]
+    crossed_windows: number[]
+    unbroken_windows: number[]
+    overhead_windows: number[]
+    nearest_overhead_window: number | null
+    overhead_distance_atr: number | null
+    overhead_distance_pct: number | null
+  }
+  spring?: {
+    context: string
+    longer_support_windows: number[]
+    breached_windows: number[]
+    reclaimed_windows: number[]
+    unreclaimed_windows: number[]
+    nearest_support_window: number | null
+    support_distance_atr: number | null
+    support_distance_pct: number | null
+  }
+}
+
 export interface WyckoffChartData {
   symbol: string
   as_of?: string | null
-  status: 'ok' | 'not_selected'
+  status: 'ok' | 'not_selected' | 'no_data'
   message?: string
   channel?: string
   stage?: string
@@ -1576,15 +1659,57 @@ export interface WyckoffChartData {
     support: number
     resistance: number
     mid: number
+    creek?: number
+    window_start?: string
+    window_end?: string
+    range_start?: string
+    range_confirmed_at?: string
     selected_window?: number | null
     boundary_source?: string | null
     quality_score?: number | null
+    established_at?: string
   } | null
+  range_candidates?: Array<{
+    window: number
+    quality: number
+    support_tests: number
+    resistance_tests: number
+    inside_ratio: number
+    drift_width_ratio: number
+    slope_width_ratio: number
+    rejection_reasons: string[]
+  }>
+  multi_range?: WyckoffMultiRange
   v2_events?: Array<{
+    event_id?: string
+    parent_event_id?: string | null
+    range_id?: string
     event_type: string
     state: string
     detected_at: string
+    test_candidate_at?: string | null
+    tested_at?: string | null
+    confirmed_at?: string | null
+    invalidated_at?: string | null
+    invalidation?: number | null
+    reason?: string
+    range_snapshot?: Record<string, unknown>
+    range_diagnostics?: WyckoffMultiRange
+    metrics?: Record<string, unknown>
+    research?: { confirmation_path?: string; [key: string]: unknown }
   }>
+  checks?: Array<{
+    kind: string
+    date: string
+    event_id?: string
+    conditions: Array<{ key: string; label: string; actual: unknown; threshold: string | null; passed: boolean | null }>
+    [key: string]: unknown
+  }>
+  config?: Record<string, unknown>
+  history_start?: string
+  history_bars?: number
+  state_intervals?: WyckoffStateInterval[]
+  intervals_unavailable_reason?: string
   triggers?: Record<string, { symbol: string; score: number } | null>
   top_sectors?: string[]
 }
@@ -2605,6 +2730,10 @@ export const api = {
         ? `/api/watchlist/enriched?ext_columns=${encodeURIComponent(extColumns)}`
         : '/api/watchlist/enriched',
     ),
+  wyckoffWatchlist: () => request<{ as_of: string | null; rows: WyckoffWatchlistRow[] }>('/api/wyckoff/watchlist'),
+  wyckoffWatchlistRemove: (symbol: string) => request<{ removed: string }>(
+    `/api/wyckoff/watchlist/${encodeURIComponent(symbol)}`, { method: 'DELETE' },
+  ),
 
   // timeframe='all' 时不传参数 → 后端不过滤周期, 返回日线+分钟合并列表
   screenerStrategies: async (assetType?: 'stock' | 'etf' | 'index', timeframe: '1d' | '1m' | 'all' = '1d') => {
@@ -2615,6 +2744,8 @@ export const api = {
   },
   wyckoffChartData: (symbol: string) =>
     request<WyckoffChartData>(`/api/strategies/wyckoff/${encodeURIComponent(symbol)}`, { quiet: true }),
+  wyckoffTimeline: (symbol: string, asOf: string, historyStart?: string) =>
+    request<WyckoffChartData>(`/api/strategies/wyckoff/${encodeURIComponent(symbol)}/timeline?as_of=${encodeURIComponent(asOf)}${historyStart ? `&history_start=${encodeURIComponent(historyStart)}` : ''}`, { quiet: true }),
   screenerRunPreset: (strategy_id: string, pool?: string[], asOf?: string, extColumns?: string, assetType: 'stock' | 'etf' = 'stock', timeframe: '1d' | '1m' = '1d', forceRecompute = false) =>
     request<ScreenerResult>('/api/screener/run_preset', {
       method: 'POST',

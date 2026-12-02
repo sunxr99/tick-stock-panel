@@ -37,6 +37,7 @@ from app.api import (
     strategy,
     watchlist,
     wyckoff_v2,
+    wyckoff_watchlist,
 )
 from app.api import auth as auth_api
 from app.api import settings as settings_api
@@ -463,6 +464,7 @@ app.include_router(watchlist.router)
 app.include_router(screener.router)
 app.include_router(backtest.router)
 app.include_router(wyckoff_v2.router)
+app.include_router(wyckoff_watchlist.router)
 app.include_router(mining.router)
 app.include_router(intraday.router)
 app.include_router(indices.router)

@@ -22,6 +22,24 @@ export function boardTag(symbol: string): { label: string; color: string } | nul
   return null
 }
 
+/** 自选和观察池共用的同行代码/名称入口。 */
+export function StockSymbolButton({ symbol, name, onClick, trailing }: {
+  symbol: string
+  name?: string | null
+  onClick: () => void
+  trailing?: ReactNode
+}) {
+  const board = boardTag(symbol)
+  return (
+    <button type="button" onClick={onClick} className="flex items-center gap-1 text-left min-w-0">
+      <span className="font-mono text-foreground text-xs group-hover:text-accent transition-colors duration-150">{symbol}</span>
+      {name && <span className="text-xs text-secondary truncate group-hover:text-foreground transition-colors duration-150">{name}</span>}
+      {board && <span className={`shrink-0 inline-flex items-center justify-center w-[18px] h-[18px] rounded text-[9px] font-bold leading-none border ${board.color}`}>{board.label}</span>}
+      {trailing}
+    </button>
+  )
+}
+
 // ===== RSI 指标带颜色 =====
 
 export function RSIBadge({ value }: { value: number | null | undefined }) {

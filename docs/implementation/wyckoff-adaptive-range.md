@@ -1,12 +1,61 @@
 # Wyckoff 结构信号引擎动态交易区间实施记录
 
-基线：`feature/dev` / `821abb8d1ae0907435263a88f7a12a4a5e453e15`。动态区间现在由 `StrategyEngine._run_wyckoff_funnel()` 在实际策略运行时启用，并为个股详情提供中轴、阻力、支撑线。当前正式候选是 L3 与 L1 当日新检测/新确认的 V2 Spring/SOS/LPS 信号股的并集，再应用基础过滤；L2 `sos` 入选通道与 V2 的 SOS 事件是不同规则。VP5、VP20、VP60 和原 SOS/LPS 状态机阈值均未修改。漏斗内 CZSC B 点计算暂时停用。
+初始改造基线：`feature/dev` / `821abb8d1ae0907435263a88f7a12a4a5e453e15`。本记录更新至 **2026-11-28**，描述当前工作区实现，不代表已部署。动态区间现在由 `StrategyEngine._run_wyckoff_funnel()` 在实际策略运行时启用，并为个股详情提供中轴、阻力、支撑线。当前正式候选是 L3 与 L1 当日新检测/新确认的 V2 Spring/SOS/LPS 信号股的并集，再应用基础过滤；Spring 回测观察候选不独立入选，需求确认后可入选。L2 `sos` 入选通道与 V2 的 SOS 事件是不同规则。VP5、VP20、VP60 未修改。漏斗内 CZSC B 点计算暂时停用。
 
-改动文件：`backend/app/wyckoff/v2/{config,range_engine,engine,models,backtest}.py`、`backend/app/strategy/engine.py`、`backend/app/api/strategy.py`；`backend/tests/{test_wyckoff_range_adaptive,test_wyckoff_v2}.py`；`backend/scripts/{benchmark_wyckoff_adaptive,compare_wyckoff_adaptive_local}.py`；`frontend/src/{lib/api.ts,components/StockPanel.tsx,pages/Backtest.tsx,pages/Screener.tsx,pages/backtest/WyckoffV2Backtest.tsx}`；`docs/ai-context/index.md` 与本记录。
+主要实现入口为 `backend/app/wyckoff/v2/`、`backend/app/strategy/engine.py`、策略/API 缓存层，以及前端 `StockPanel`、`wyckoffChart.ts`、`Screener` 和 `WyckoffV2Backtest`。当前规则查 [WYCKOFF.md](../strategy/WYCKOFF.md)，上游迁入范围查 [WYCKOFF_SOURCE_MAP.md](../strategy/WYCKOFF_SOURCE_MAP.md)。
+
+## 工作进度与交接（2026-11-28）
+
+| 工作 | 当前状态 | 剩余事项 |
+| --- | --- | --- |
+| 正式候选接线 | 已实现 L3 与 L1 当日有效 V2 信号取并集，再应用基础过滤；漏斗内暂停 CZSC B 点 | 本轮信号改动后尚未全市场重跑核对数量及入选来源 |
+| L1 扫描提速 | 已实现完整分析归档、逐日区间扫描归档、Numba 与默认双进程；小样本分析对象一致 | 全市场耗时、资源峰值及跨日期收益验证待补 |
+| 加载与耗时 | 策略卡加载时显示“计算中＋耗时”，完成后在黄色结果数后显示耗时 | 新版页面实际服务联调待补 |
+| Spring / LPS | 已实现下节所列测试、确认及失效边界修复 | 新版长期/样本外收益与误报验证待补 |
+| 事件展示与缓存 | 里程碑按实际发生日标记，正式/研究版本更新，重跑后失效详情图查询 | 重启后端并按指定交易日重载，核对页面与 API 一致 |
+| 支撑区域＋盈亏比买点 | 讨论已记录，尚未实现或启用 | 按下节设计补数据契约、图示、逐日前缀验证和收益对照 |
+
+当前停在“信号规则优化已实现并完成定向验证，区域买点待设计实现”。SOS 确认图标的语义已修正，策略规则未变；尚未执行服务重启、全市场重跑或自动提交。
+
+### 待实现：将结构确认与区域入场分开
+
+用户希望在价格回踩到合适区域、盈亏比合格时评估买入，而不是把 `LPS_CONFIRMED` 自动视作买点，也不要求先确认 LPS 再等待第二次回踩。`SOS_CONFIRMED` 也只是后续收盘守住冻结 Creek 的结构确认，不限制确认价距 Creek 的距离，也不产生 Entry；确认日可能已明显拉升，不能据此追价。当前正式候选仍会纳入当日 `SOS_DETECTED` 和 `SOS_CONFIRMED`，其含义是值得跟踪，不等于可以买入。当前经典/浅 LPS Entry 都基于供应测试和突破局部高点，尚不包含区域及 RR 评估。
+
+后续实现采用以下设计方向，具体区域宽度、止跌证据、阈值和优先级尚待确定：
+
+1. 结构事件有效是背景；入场区域事先基于事件冻结的 Creek、Spring 支撑或当时已知的有效回踩支撑定义，不能用未来低点倒推。SOS 突破日及确认日均独立检查价格是否仍在预定区域、下一可执行价格的 RR 是否合格；若价格已远离，则保留结构候选并等待回踩，不把确认当作买点。
+2. 在区域内观察供应收缩和止跌证据，例如缩幅、下探收回、低点不再降低；无需强制等到突破最近三根高点才评估。各证据仍需转成可测试规则。
+3. 结构失效价为 `S`，保守且当时已知的阻力目标为 `T`，可执行入场价为 `P`，要求 `S < P < T`，计算 `RR = (T - P) / (P - S)`。不可为达标任意缩紧止损或使用未来高点；缺少可靠目标时标为不可评估。3:1 只是曾讨论的研究初值，未设为当前默认条件。
+4. 分开记录“当前仍在入场区域”和“当日触及过区域但收盘已远离”。日线条件收盘后才可知；下一实际可交易价格仍须重算区域与 RR，跳空离开区域时不能沿用旧买点结论。
+5. 展示层将“支撑区入场条件满足”与 SOS/LPS 等结构确认分开，保留候选、有效测试、需求确认的原始日期。SOS 确认现改为中性结构标记；有效 Test 和其他确认仍使用既有入场样式，完整标签及区域/目标/RR 展示尚未改造。
+
+验收至少覆盖：SOS 检测/确认当日已快速上涨但不满足区域或 RR、SOS 后回踩时尚未达到 LPS 确认、确认但价格过高不满足入场、区域内供应测试满足但尚未突破局部高点、目标缺失、结构失效、次日跳空、追加未来 K 不改变历史判定，以及经典/浅 LPS 分别对照。不能把当前 69 项规则测试或旧研究报告当成此待实现功能的验证。
 
 ## 配置与算法
 
-`WyckoffV2Config.range_detection_mode` 库默认仍为 `fixed`，沿用原 90 根回看、至少 40 根、原质量公式及固定模式事件输出。正式 Wyckoff 策略对全部 L1 股票显式使用 `adaptive`，扫描 `(20, 30, 45, 60, 90)` 个交易日窗口；当天新检测或新确认的 Spring/SOS/LPS 候选与确认事件可使股票入选，EVR 观察和往日未变化事件不入选。新参数均在 `WyckoffV2Config` 中独立配置并校验：最低质量 0.60、质量带 0.10、双边至少 2 次独立测试、触边间隔 3 根、区间内收盘比例至少 0.75、净漂移/平台宽度不超过 0.50、回归趋势位移/平台宽度不超过 0.50、宽度 2–16 ATR 且不超过支撑价的 45%；分位数边界质量扣 0.10。这些是研究初值，未经过广泛收益验证。
+### 2026-11-29：确认前 Spring Test 供应条件优化
+
+合格供应测试统一进入 `TEST_VALID`，取消按 CLV 分流新观察候选；后续沿用既有 `close > Test high` 确认规则。量能为 RVOL20≤0.8，或相对 Spring 量≤0.6 且 RVOL20≤1.2；RVOL20 排除当天并取此前 20 个有效成交日。close 允许低于冻结支撑 0.5 个冻结 ATR，low 必须严格高于 Spring low。保留相对 Spring 振幅≤0.8，增加 TR / 前日 ATR≤1，防止跳空窄幅误判。Test 复用 LPS 负面证据公式但使用独立参数；拒绝当日 Test 不终止 Spring。诊断保存 TR 与振幅各自相对 Spring 的比率。正式版本和研究版本已更新，旧结果不会误作新规则结果。详见 [验证报告](../research/wyckoff-spring-test-20261129.md)。
+
+原 Spring 检测、硬失效、等待期限、最终确认公式、SOS/LPS 与区间识别未改。源码没有独立的“先反弹再回踩”趋势门槛；当前仍由冻结支撑距离与低点关系界定测试位置。未增加确认后 Test。以下 11 月 28 日记录为当时实现，CLV 分流已由本节替代。
+
+### 2026-11-28：Spring 回测与确认、LPS 边界修复（历史记录）
+
+本节“回测”指 Spring 后的供应回踩测试（Test），与历史收益回测区分。
+
+- Spring 仍按价格假跌破及 20 日成交量中位数分为低供应、常量、高 effort；只有低供应型在检测日生成 `spring_aggressive`。常量与高 effort 检测仍可进入事件候选池，但不再生成当天的激进入场记录。
+- 冻结支撑附近（1 个冻结 ATR 内）、低点不低于 Spring 低点、收回支撑、成交量不超过前 20 日中位数的 80%、振幅不超过 Spring 的 80%：收盘位置达到 0.55 时沿用 `TEST_VALID` / `spring_standard`；未达到时记录 `SPRING_TEST_CANDIDATE`，不生成入场、不单独加入正式结果。
+- 回测候选在随后 10 根内守住候选低点，收盘突破从候选到前一日的完整回测最高价，同时阳线、收盘位置 ≥0.65、量不低于此前 20 日中位数，生成 `spring_test_confirmed`。候选低点被下破后撤销该锚点，重新等待合格回测；硬失效仍由 Spring 低点及容差控制。
+- 低供应 Spring 无回测记录时，在原 10 根等待期内直接出现需求 K 线，收盘突破 Spring 高点 + 0.2 个当日 ATR，生成 `spring_direct_confirmed`；常量、高 effort 不走此路径。原有效 Test 后突破高点的 `spring_conservative` 保留。
+- 事件新增可选 `test_candidate_at`、`tested_at`，`confirmed_at` 只记录需求确认；图表按各自日期画检测、回测、确认、失效。检测/候选使用观察标记；SOS 确认为中性结构标记，其他确认及有效 Test 暂用既有入场样式；旧缓存的 Test 日期仍可读取。
+- 经典 LPS 在候选创建当日即检查 Creek 收盘失效和回撤深度，破位不再先生成候选；失败 SOS 不得再次复活为旧父事件，浅 LPS 破位/到期会结束未确认候选。
+- 正式结果版本更新为 `l1_v2_union_spring_tests_v2`，研究回测引擎版本为 `v2-spring-test-confirmation-3`；完整回放/区间归档既有实现按 V2 源文件摘要自动失效。重新运行后失效个股详情查询，避免继续显示旧图标。
+
+逐日前缀验证：001232.SZ 在 2026-11-23 为常量 Spring 检测，无激进入场；11-25 为回测观察候选；11-26 继续等待；11-27 才生成 `spring_test_confirmed`。确认没有回写到 11-25。以上是规则行为验证，不是收益有效性证明。
+
+验证：V2 规则/回测、漏斗、动态区间、详情接口及策略缓存共 69 项后端测试通过；`pnpm exec node --test tests/wyckoffChart.test.mjs` 的 6 项日期/标记回归通过，`pnpm build` 通过。上述 V2/API/测试文件的 Ruff 通过；`strategy/engine.py` 整文件仍有与 HEAD 相同的 23 项既有告警，本次未新增。`git diff --check` 通过。
+
+`WyckoffV2Config.range_detection_mode` 库默认仍为 `fixed`，沿用原 90 根回看、至少 40 根、原质量公式及固定模式事件输出。正式 Wyckoff 策略对全部 L1 股票显式使用 `adaptive`，扫描 `(20, 30, 45, 60, 90)` 个交易日窗口；当天新检测或新确认的 Spring/SOS/LPS 事件可使股票入选，但 `SPRING_TEST_CANDIDATE` 仅观察，EVR、失效事件和往日未变化事件也不独立入选。新参数均在 `WyckoffV2Config` 中独立配置并校验：最低质量 0.60、质量带 0.10、双边至少 2 次独立测试、触边间隔 3 根、区间内收盘比例至少 0.75、净漂移/平台宽度不超过 0.50、回归趋势位移/平台宽度不超过 0.50、宽度 2–16 ATR 且不超过支撑价的 45%；分位数边界质量扣 0.10。这些是研究初值，未经过广泛收益验证。
 
 对事件索引 `i`，每个候选只读 `[i-W, i)`。ATR 与 Swing 极值按股票预计算一次；Swing 只使用在 `i-1` 前已得到右侧 `swing_window` 根 K 线确认的点。优先用候选窗口最近 5 个有效 Swing 的中位数形成支撑/阻力，少于 2 个时对该侧回退至 10%/90% 分位数，并降低质量。连续贴边仅算一次测试；必须离开边界区域、经过最小间隔再返回才计新测试。
 
@@ -18,7 +67,9 @@
 
 新 L1 扫描的合成样本基准为 10 只、每只 320 根日 K 约 5.5 秒（单进程本地测试）；数千只股票的真实运行时间、API 超时和资源占用尚未实测。这个数字只能提示成本量级，不能作为生产环境耗时保证。
 
-## 同一日线样本的对照
+## 动态区间初版的同一日线样本对照
+
+本节保留动态区间初次接入时的结果；没有按 2026-11-28 的 Spring/LPS 规则重算，不作为新版信号收益证明。
 
 运行 `uv run --frozen python scripts/benchmark_wyckoff_adaptive.py --symbols 500`。下表样本为脚本生成的确定性 OHLCV，**不是市场实测收益**；两模式使用相同股票、日期和价格输入。
 
@@ -59,7 +110,9 @@ uv run --frozen python scripts/compare_wyckoff_adaptive_local.py --start-date 20
 
 这一小样本只用于检查研究回测管线。它提示动态模式显著增加事件数，却没有提供足够的独立样本证明收益改善；后续需固定复权口径、基准指数、行业快照与更大样本池，分开统计假突破、确认率和 5/10/20 日收益。
 
-## 实测性能
+## 归档与并发优化前的历史性能基线
+
+以下数字为动态区间初版；2026-11-27 增加归档、Numba 与并发后的实测见文末，不把两组数据直接当作同环境提速比。
 
 同一脚本重复运行，单进程、同一 91 根日线样本，按模式依次处理不同股票代码；RSS 为每 100 只采样一次的进程内存，不能视为严格瞬时峰值。尾部请求中 fixed 使用尾部快路径，adaptive 为保证区间身份一致性使用完整回放。
 
@@ -73,7 +126,103 @@ uv run --frozen python scripts/compare_wyckoff_adaptive_local.py --start-date 20
 
 ## 验证和边界
 
-- 动态接入前，`uv run --frozen python -m pytest tests/test_wyckoff_range_adaptive.py tests/test_wyckoff_v2.py tests/test_wyckoff_v2_backtest.py tests/test_wyckoff_funnel.py tests/test_strategy_wyckoff_cache.py -q` 曾通过 38 项、0 项失败；覆盖短历史、零 ATR、趋势、独立测试、Spring 影线、质量带、未来前缀、区间滚动、事件冻结、研究参数网格及固定模式回归。参数网格的零事件样本还暴露了回测汇总重复事件率除以零的问题，已为该路径加入零分母保护。此次将 adaptive 接入正式 Wyckoff 运行和详情接口后未重跑测试。
-- `uv run --frozen python -m ruff check`（改动的 Python 文件）、`pnpm build`、`git diff --check`：均通过。
-- 后续启用动态区间的接线改动：`pnpm build` 与 `git diff --check` 通过。对两个整文件运行 Ruff 时有 47 条诊断，均位于本次接线改动范围之外；所改行没有 Ruff 诊断。该接线改动未重跑回归测试。
+- 2026-11-28 功能阶段使用当前工作区 Python 运行定向测试，以下 7 个文件合计 69 项通过：`test_wyckoff_v2.py`、`test_wyckoff_v2_backtest.py`、`test_wyckoff_funnel.py`、`test_wyckoff_range_adaptive.py`、`test_strategy_wyckoff_cache.py`、`test_strategy_cache.py`、`test_screener_cache_api.py`。覆盖 Spring 新确认路径、失败边界、L1 并集、动态区间、详情及缓存版本等；不是全仓测试。
+- 前端 `pnpm exec node --test tests/wyckoffChart.test.mjs`：6 项通过；`pnpm build` 通过。V2/API 与对应测试的定向 Ruff 通过；`strategy/engine.py` 与 HEAD 对比均为 23 项既有诊断，未新增，不表示完整 Ruff 已通过。
+- 本次仅整理文档，未重复运行上述代码测试或构建；交付前另行执行文档链接检查和 `git diff --check`。
+- Windows 本地虚拟环境曾迁移目录，直接调用 `pytest` 启动器会导入旧检出路径。复现时在 `backend/` 使用 `uv run --frozen python -m pytest`，并给 `--basetemp` 指定新的临时目录；不要把旧检出的结果算作当前代码验证。
 - 相同输入的动态模式 `full_replay=True/False` 输出完全一致，包括事件、`range_id` 与区间快照；前缀追加未来 K 线不改变先前已确认区间。若输入数据本身被截断到不同历史起点，首次合格区间可能仍发生身份差异；跨数据截取版本持久化 `range_id` 前须引入稳定锚点。
+
+后端定向测试复现命令（在 `backend/`，临时目录名每次换新）：
+
+```powershell
+uv run --frozen python -m pytest tests/test_wyckoff_v2.py tests/test_wyckoff_v2_backtest.py tests/test_wyckoff_funnel.py tests/test_wyckoff_range_adaptive.py tests/test_strategy_wyckoff_cache.py tests/test_strategy_cache.py tests/test_screener_cache_api.py -q -p no:cacheprovider --basetemp .tmp-wyckoff-doc-recheck
+```
+
+## L1 扫描性能优化（2026-11-27）
+
+正式 Wyckoff 漏斗的 V2 扫描现在有两层本地归档，路径为数据目录下的 `wyckoff_v2_range_archive`：
+
+1. 同一股票、相同配置和完全相同的日线 OHLCV 输入可复用完整 V2 分析。输入任一根 K 线变化、配置变化、V2 实现源码变化或归档损坏时重算。该层主要加速同日期重复运行。
+2. 跨日期的滚动 320 根日 K 只复用依赖窗口和 ATR 输入签名完全一致的逐日动态区间扫描结果。事件状态机仍从当次输入的第一根日 K 顺序回放，保持原有区间 ID 与信号语义。最新交易日的候选窗口诊断总是重新计算；数据修订、配置或 V2 实现源码变化使相关归档失效。该层主要加速次日运行。
+
+归档使用压缩 JSON 和原子替换；读取或写入失败时继续按原计算路径执行，不把归档当作唯一数据源。扫描中的独立触边计数使用 Numba 编译（未安装 Numba 时回退 Python）。正式策略可用 `WYCKOFF_V2_WORKERS` 配置 1–4 个进程，默认 2；少于每进程 32 只 L1 股票时自动单进程。任务提交有界，每个进程最多排队两只，返回结果仍按原 L1 顺序处理。运行快照的 `v2` 诊断包含工作进程数、扫描耗时、两层归档命中及区间扫描未命中次数。
+
+本地对照：`uv run --frozen python scripts/benchmark_wyckoff_v2_batch.py --as-of 2026-11-26 --symbols 30 --archive`。脚本对同一份仓库日线比较单进程、双进程、同日期归档及模拟次日滚动窗口；逐项比较完整分析对象。80 只本地股票的无归档对照为单进程 25.100 秒、双进程 18.100 秒。30 只本地股票的最新对照为单进程 8.662 秒、双进程 7.703 秒、同日期完整归档 2.150 秒（30/30 命中）；模拟次日的逐日区间扫描命中 6,835 次，归档 5.299 秒、重新计算 6.412 秒。各组完整分析均相同。这些是本机小样本，不应外推为 4,282 只 L1 的生产耗时或收益变化。原有滚动窗口的历史起点会移动，故尚未使用跨日期事件状态检查点；要实现真正的增量状态回放，还须先定义稳定区间身份和回放起点。
+
+## Wyckoff 图表事件轨道（2026-11-29）
+
+- 个股详情的日 K 默认隐藏 Wyckoff 主图标记，独立开关可恢复；价格区间线、均线、涨停标记及 VP 继续使用原组件。成交量下新增 170px 的 Spring / SOS-LPS 双轨道，支持折叠与隐藏。轨道用浅灰背景、加宽的状态色带与 18px 事件节点；同事件重叠时使用窄侧带。色带先按主题与背景混色后绘制，避免逐交易日矩形叠加形成深色竖线。
+- 轨道复用同一个 ECharts 实例的多 grid：所有 grid 均为 `left=60/right=20`，共用交易日 category 数据、inside dataZoom 和 axisPointer link。同日、同轨、同区间的同类事件里程碑只显示最高优先级图标，悬浮提示保留全部事件 ID；SOS 与 LPS、经典与浅 LPS 等不同事件家族继续分开，同日同轨超过 4 个显示节点时再聚合。节点不移动日期坐标，不跨事件连接。
+- `GET /api/strategies/wyckoff/{symbol}/timeline?as_of=YYYY-MM-DD` 经仓库读取截至该日的最近 320 根日线，使用正式流程相同的 adaptive V2 配置。相同输入优先读取既有完整分析归档，缺失时复用区间扫描归档；图表请求不写策略结果、观察池或回放归档。进程内缓存限 16 份，以实际输入与配置签名区分。
+- 详情节点只从 `detected_at/test_candidate_at/tested_at/confirmed_at/invalidated_at` 生成，按事件 ID、里程碑与日期去重。检测日与确认日分开；测试未通过的普通交易日不生成失败节点。Spring 的 TEST_TIMEOUT / TEST_REJECTED / NO_FOLLOW_THROUGH 表示观察结束，使用灰色方形；HARD_INVALIDATION 等明确失败状态使用叉号。
+- 点击节点会在主图标出该交易日并展开诊断。诊断按所选日重新取前缀结果，并传回主时间轴的 `history_start` 固定历史起点，避免截取起点变化使区间 ID 改变。后端只格式化已有判断结果和当次配置阈值，前端不重算条件。
+- 点击历史节点后的冻结支撑与 Creek 使用带日期范围的折线绘制，截止到所选节点日；缩放窗口内保留可见部分。不能用仅含两个端点的 ECharts `markLine` 表示这类边界：区间起点落在当前缩放窗口外时，ECharts 会过滤整条线，导致节点选中但边界不可见。无日期范围的当前区间水平线继续沿用原绘制方式。
+- 引擎现在随逐日计算记录事件创建、每次状态变化，以及 SOS 确认后 LPS 观察窗口的开启与按原期限结束。图表接口按实际交易日把同日最终状态组成包含起止日、事件 ID、父事件 ID、交易区间 ID 的 `state_intervals`；终止/确认结果只在发生日着色，SOS 的 LPS 观察从确认后首个可检测交易日开始。前端按这些后端区间绘制低透明度色带，不从最终状态倒推历史。LPS 负面过滤记录缺少父事件 ID 时只作为当日诊断，不自动关联某个 SOS。
+- 完整分析归档升级到版本 3，保存 `state_transitions`。归档仍按行情输入、配置及 V2 源码摘要校验；策略代码或配置更新后的下一次正式执行会重算并原子替换该股票旧归档。图表回放保持只读，进程内缓存也包含相同签名；历史截止日查询不会写入正式归档。
+- 无 Spring/SOS 事件关联的 EVR 供需观察不强行接入这两条事件链，仍可在所选日诊断或开启主图标记后查看。
+- 色带及同日节点补充验证：相关后端测试 96 项通过、前端节点/色带/信号测试 22 项通过，生产构建通过。603598 截至 11/27 的本地接口返回 32 段 Spring 与 SOS/LPS 状态区间，11/23 检测、11/24—25 等待 Test、11/26 Test 通过、11/27 确认分别着色；过去截止日不显示未来确认。图表实测色带与节点、成交量和主图共用日期轴。
+- 同区间重复事件修复：SOS 检测或已确认但 LPS 观察期尚未结束时，不再新建同区间 SOS；原观察期结束后仍可产生独立 SOS。Spring 在旧事件确认当天不再新建同区间 Spring。正式选股缓存版本同步升级，重新执行时会以新事件结果替换旧缓存。002042.SZ 截至 2026-11-27 的本地回放只保留 11/26 SOS 于 11/27 确认，27 日不再有另一条 SOS 检测及其蓝色色带；603598.SH 的 11/27 Spring 确认日也不再重复检测。
+
+本次可视化修改文件：
+
+| 文件 | 变更 |
+| --- | --- |
+| `backend/app/services/wyckoff_chart.py` | 只读前缀回放、归档复用、诊断条件展示 DTO |
+| `backend/app/wyckoff/v2/engine.py` / `models.py` / `replay_archive.py` | 记录并归档逐日状态转换，版本 3 在代码/配置变化后重算覆盖 |
+| `backend/app/api/strategy.py` | 新增 timeline 查询路由，原选股路由行为不变 |
+| `frontend/src/components/EChartsCandlestick.tsx` | Wyckoff 副图注册、同轴联动、节点点击与 K 线定位 |
+| `frontend/src/components/StockDailyKChart.tsx` | 在成交量之后接入轨道，独立接收 Wyckoff 主图标记，窄屏工具栏换行 |
+| `frontend/src/components/StockPanel.tsx` | 截止日查询、轨道控制与诊断编排 |
+| `frontend/src/components/WyckoffDiagnostics.tsx` | 可折叠诊断，展示实际值、阈值与已有判定 |
+| `frontend/src/lib/wyckoffChart.ts` | 事件 ID 去重、里程碑日期、密集节点聚合，以及后端状态区间的交易日色带 |
+| `frontend/src/lib/api.ts` / `queryKeys.ts` | DTO、接口及含截止日/历史起点的缓存键 |
+| `backend/tests/test_wyckoff_chart.py` / `frontend/tests/wyckoffChart.test.mjs` | 前缀隔离、同日独立事件、去重、空/错路径与只读边界验证 |
+
+新增服务和测试文件的 Ruff、`git diff --check` 通过；`api/strategy.py` 全文件仍有既有 lint 告警，新增路由没有新增告警。前端构建仍提示既有大 chunk 和 Browserslist 数据过期，不影响构建成功。本次未修改策略识别或观察池管理代码；查询后正式缓存仍为 2026-11-27 的 106 只结果，包含 603598。
+
+## 多周期区间诊断（2026-12-01）
+
+本次增加结构证据展示，主区间选择、边界计算、质量评分、Spring/Test/SOS/LPS、负面过滤、正式准入和观察池规则保持原实现。实际扫描窗口仍为 20/30/45/60/90 个交易日；多窗口指不同长度的日线窗口，不是分钟/日/周 K 混用。
+
+### 数据与时点
+
+- `analysis.diagnostics.multi_range` 保存当前检测日的全部合格候选，包含质量带之外的候选；原 `range_candidates` 继续包含最后检测日各窗口的拒绝理由。新增模块 `range_diagnostics.py` 直接复用 `AdaptiveRangeScan`，不再识别区间或重跑候选周期的事件检测。
+- 候选沿用原字段：`window`、`window_start/window_end`、`support/creek`、`quality`、`width_atr`、`support_tests/resistance_tests`、`inside_ratio`、`boundary_source`；对应需求中的窗口长度、起止日期、质量评分和边界方法，不新增同义字段副本。补充 `is_primary`、`support_distance_atr/creek_distance_atr` 及各自的距离分类。
+- 所有候选统一使用主区间的 `atr`，即检测日前一根日 K 的 ATR；`reference_atr_date` 明确记录该日。当前日价格只用于边界关系，不参与候选边界及参考 ATR。距离分类上界分别为 0.5、1.0、2.0 ATR，均包含上界；最后一档为大于 2.0 ATR。
+- SOS 记录所有合格 Creek 的已越过/尚未越过窗口，以及更长周期且高于主 Creek 的窗口；最近上方 Creek 必须严格高于当前收盘，距离分别为 `(Creek-close)/ATR` 和 `(Creek/close-1)*100`。收盘等于 Creek 计为尚未越过，但不计入严格上方列表。该价格关系不代表对应周期已满足完整 SOS。
+- Spring 记录更长周期支撑、最低价严格跌破的支撑、跌破后收盘严格收回的支撑及仍未收回的支撑，并区分局部收回、多周期收回和部分收回。最近下方支撑为全部合格候选中严格低于收盘的最高支撑；距离为 `(close-support)/ATR` 和 `(1-support/close)*100`。这里的“下方有效”仅表示检测时合格区间的边界，不增加支撑有效性或交易准入规则。
+- Spring/SOS 检测时把诊断保存到事件的可选 `range_diagnostics`，不修改原 `range_snapshot`。后续确认、Test 和失效均保留该检测时快照。LPS 不复制另一份候选数据，展示时从父 SOS 读取；父快照缺失时明确显示无数据，不使用当前区间补填。
+
+### 归档、界面和研究
+
+- 逐日区间归档和完整分析归档升级为版本 4。逐日归档额外保存**全部合格候选**及校验摘要；历史命中时恢复候选，最后检测日仍重新计算完整的通过/拒绝诊断。旧归档通过既有版本和源码摘要机制失效，不迁移或批量删除用户文件。完整分析 JSON 读取时，新事件字段有默认值。
+- 图表 timeline 接口新增当前 `multi_range`，事件携带自身冻结诊断；接口继续只读。进程内缓存和磁盘归档使用既有输入、配置及实现摘要区分版本。正式结果缓存无需因为诊断字段而改变选股版本；详情图独立计算/复用兼容归档。
+- 日线详细诊断新增可折叠候选表、边界差异和 SOS/Spring 说明。主图默认显示主区间上下沿，其他周期按窗口独立勾选；切股、切日期、切事件时开关按上下文隔离。历史事件画线使用父事件冻结快照并截止到选中日；价格完全相同的额外边界合并标签，表格仍逐窗口保留。桌面和窄屏表格支持横向滚动。
+- `run_event_backtest_frames` 的研究报告增加 `multi_range`：按全部回放合格交易日统计主窗口比例、其他候选相对主区间的支撑/Creek ATR 差异分布；按请求范围内的**事件检测日**统计 SOS 上方 Creek 比例，并按距离档和 Spring 支撑差异/收回类别分组汇总后续表现。`cohort_counts` 与各期限可计算样本数分开，无足够未来数据时报告空样本。后续表现沿用检测日后下一交易日开盘入场、T+N 收盘计量，仅为研究统计，不改变 Entry，也不据此自动调参。主窗口比例的范围包含用于预热的回放日，报告显式标明统计范围。
+
+### 验证与开销
+
+修改前保存了 603598.SH、002042.SZ、000711.SZ、000819.SZ、000001.SZ 截至 2026-11-27 的同一份本地日线，每只取最近 320 根。修改后逐项比较：40 个事件、32 条 Entry 的原字段、全部状态转换、区间 ID、冻结快照、原诊断及主区间均完全一致，25 个 Spring/SOS 事件新增诊断。漏斗、正式缓存和观察池定向测试另行覆盖准入链路；没有重跑或覆盖全市场正式选股结果。
+
+该小样本产生 430 个合格区间观测日，主窗口占比为 20 日 16.74%、30 日 28.37%、45 日 27.44%、60 日 17.21%、90 日 10.23%；9 个 SOS 中 1 个存在尚未越过的更长周期 Creek。样本仅用于验证统计管线，不用于推断收益有效性。
+
+四轮交替调用修改前后引擎、相同五只股票和 320 根输入、预热 Numba 后，中位回放耗时为 1.357 秒和 1.379 秒（约 +1.6%）。新增热路径只遍历最多五个已计算候选，事件发生及最后检测日才展开完整诊断。该五只股票的压缩逐日归档从 129,552 字节增至 180,267 字节，完整分析归档从 37,653 字节增至 43,765 字节；不存在每周期重新运行完整策略的开销。这些数字只代表本机小样本。
+
+页面实测：002042.SZ 于 2026-11-26 仍为原 SOS 检测，45 日主 Creek 3.9005，90 日上方 Creek 约 4.048，距检测日收盘约 0.277 ATR / 1.46%；候选画线默认关闭，可独立勾选。正式确认规则不受这条上方边界诊断影响。
+
+本轮修改文件（叠加在工作区已有改动之上）：
+
+| 文件 | 本轮职责 |
+| --- | --- |
+| `backend/app/wyckoff/v2/range_diagnostics.py` | 新增候选边界比较、SOS/Spring 价格关系和有界计数 |
+| `backend/app/wyckoff/v2/engine.py`、`models.py` | 接入当前诊断、事件可选冻结诊断及逐日统计 |
+| `backend/app/wyckoff/v2/replay_archive.py` | 合格候选归档、校验、恢复及版本更新 |
+| `backend/app/wyckoff/v2/backtest.py` | 多周期研究统计及分组后续表现 |
+| `backend/app/services/wyckoff_chart.py` | 传递当前/历史诊断，并补齐当前质量分展示字段 |
+| `frontend/src/lib/api.ts`、`wyckoffChart.ts` | 可选 DTO、父事件快照解析、候选边界画线 |
+| `frontend/src/components/StockPanel.tsx`、`WyckoffDiagnostics.tsx`、`WyckoffRangeDiagnostics.tsx` | 独立画线状态、折叠候选表和事件诊断 |
+| `backend/tests/test_wyckoff_multi_range.py`、`test_wyckoff_chart.py` | 边界分档、时点/未来数据隔离、信号不变、归档及接口测试 |
+| `frontend/tests/wyckoffChart.test.mjs` | 默认关闭、截止日、父快照、旧数据缺字段和重复边界合并 |
+| 本文 | 契约、时点、验证范围和开销记录 |
+
+最终验证：上述区间、事件、研究回测、图表、漏斗、正式缓存、观察池和 Spring/LPS 定向后端测试共 141 项通过；前端图表与信号测试 33 项通过，`pnpm build` 通过。本轮后端修改文件的 Ruff 检查通过。界面在 1280px 桌面和 430px 窄屏检查了折叠表、默认未勾选、额外边界开关和 SOS 上方 Creek 展示；表格在容器内横向滚动。构建仍提示已有的大 chunk 与 Browserslist 数据过期。没有运行全仓测试或全市场选股重算。

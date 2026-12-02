@@ -3,6 +3,9 @@ import { chartTheme, getTheme, useTheme } from '@/lib/theme'
 import { fmtPct } from '@/lib/format'
 import * as echarts from 'echarts'
 import type { ECharts, EChartsOption } from 'echarts'
+import { wyckoffTimelineBands, wyckoffTimelineRails, wyckoffTimelineSeries, type WyckoffNode } from '@/lib/wyckoffChart'
+import type { WyckoffStateInterval } from '@/lib/api'
+import { boundedPriceLineSeries } from '@/lib/chartPriceLines'
 
 export interface OHLC {
   date: string
@@ -69,6 +72,8 @@ export interface VolumeCompareConfig {
 interface SubChartContext {
   compact: boolean
   volumeCompare: VolumeCompareConfig
+  wyckoffNodes?: WyckoffNode[]
+  wyckoffIntervals?: WyckoffStateInterval[]
 }
 
 /** 子图定义 */
@@ -124,6 +129,21 @@ function fmtVolumeRatio(value: number | null, digits = 2): string {
 }
 
 export const SUB_CHARTS: SubChartDef[] = [
+  {
+    key: 'wyckoff', label: 'Wyckoff 信号副图', height: 210,
+    yAxisConfig: { type: 'category', data: ['Spring', 'SOS', 'LPS'], inverse: true, axisPointer: { show: false } },
+    buildSeries: (data, context) => {
+      const dates = data.map(d => d.date)
+      const railColor = getTheme() === 'dark' ? '#34363b' : '#e4e4e7'
+      return [
+        ...wyckoffTimelineRails(dates, railColor),
+        ...wyckoffTimelineBands(context.wyckoffIntervals ?? [], dates, data.at(-1)?.date ?? '', railColor),
+        ...wyckoffTimelineSeries(context.wyckoffNodes ?? [], dates, context.compact, CT().text,
+          { background: CT().tooltipBg, border: CT().border, text: CT().tooltipText }),
+      ]
+    },
+    buildInfo: () => [],
+  },
   {
     key: 'vol',
     label: '成交量',
@@ -312,7 +332,7 @@ export const SUB_CHARTS: SubChartDef[] = [
 ]
 
 /** 向后兼容的 INDICATORS 导出 (不含 vol) */
-export const INDICATORS = SUB_CHARTS.filter(s => s.key !== 'vol')
+export const INDICATORS = SUB_CHARTS.filter(s => s.key !== 'vol' && s.key !== 'wyckoff')
 
 /** 主图叠加指标 (画在 K 线上方, 不占副图空间) */
 export const OVERLAY_INDICATORS: { key: string; label: string }[] = [
@@ -340,6 +360,10 @@ interface Props {
   activeIndicators?: string[]
   /** 成交量柱相对前 N 个交易日均量的显示设置 */
   volumeCompare?: VolumeCompareConfig
+  wyckoffNodes?: WyckoffNode[]
+  wyckoffIntervals?: WyckoffStateInterval[]
+  onWyckoffClick?: (node: WyckoffNode) => void
+  selectedEventDate?: string
 }
 
 // 序列颜色 (双主题通用); 画布轴/网格/文字等主题相关色走 CT() 动态取
@@ -474,6 +498,9 @@ function buildOption(
   infoIdx: number,
   linkedPrice: number | null | undefined,
   volumeCompare: VolumeCompareConfig,
+  wyckoffNodes?: WyckoffNode[],
+  wyckoffIntervals?: WyckoffStateInterval[],
+  selectedEventDate?: string,
 ): EChartsOption {
   const candleData = data.map(d => [d.open, d.close, d.low, d.high])
 
@@ -618,7 +645,7 @@ function buildOption(
     ]))
 
   const markLineData: any[] = (priceLines ?? [])
-    .filter(line => Number.isFinite(line.value))
+    .filter(line => Number.isFinite(line.value) && !(line.start && line.end))
     .map(line => {
       const lineStyle = {
         color: line.color ?? CT().text,
@@ -636,12 +663,6 @@ function buildOption(
         padding: [2, 6],
         fontSize: 10,
         fontFamily: 'JetBrains Mono, monospace',
-      }
-      if (line.start && line.end && dateIndexMap.has(line.start) && dateIndexMap.has(line.end)) {
-        return [
-          { xAxis: line.start, yAxis: line.value },
-          { xAxis: line.end, yAxis: line.value, lineStyle, label, symbol: 'none' },
-        ]
       }
       return { yAxis: line.value, lineStyle, label, symbol: 'none' }
     })
@@ -667,6 +688,13 @@ function buildOption(
     })
   }
 
+  if (selectedEventDate && dateIndexMap.has(selectedEventDate)) {
+    markLineData.push({ xAxis: selectedEventDate, symbol: 'none',
+      lineStyle: { color: CT().crosshair, type: 'dashed', width: 1 },
+      label: { show: true, formatter: selectedEventDate, color: CT().text, fontSize: 10, position: 'insideEndTop' },
+    })
+  }
+
   series.push({
     name: 'K', type: 'candlestick', data: candleData,
     animation: false,
@@ -679,6 +707,8 @@ function buildOption(
     markArea: markAreaData.length > 0 ? { silent: true, data: markAreaData } : undefined,
     markLine: markLineData.length > 0 ? { silent: true, symbol: 'none', data: markLineData, animation: false } : undefined,
   })
+
+  series.push(...boundedPriceLineSeries(priceLines ?? [], dates, CT().text, CT().tooltipBg))
 
   if (hasMA) {
     const maLine = (key: keyof OHLC, color: string, name: string) => ({
@@ -742,14 +772,15 @@ function buildOption(
       axisLine: { show: false }, axisTick: { show: false },
       splitLine: { lineStyle: { color: CT().grid } },
       axisLabel: {
-        show: true, color: CT().text, fontSize: 9,
+        show: true, color: def.key === 'wyckoff' ? CT().textStrong : CT().text,
+        fontSize: def.key === 'wyckoff' ? 13 : 9,
         fontFamily: 'JetBrains Mono, monospace',
       },
     })
 
     xAxisIndices.push(xAxisIdx)
 
-    const subSeries = def.buildSeries(data, { compact, volumeCompare })
+    const subSeries = def.buildSeries(data, { compact, volumeCompare, wyckoffNodes, wyckoffIntervals })
     subSeries.forEach((s: any) => {
       series.push({ ...s, xAxisIndex: xAxisIdx, yAxisIndex: yAxisIdx })
     })
@@ -817,6 +848,10 @@ export function EChartsCandlestick({
   visibleBars = 60,
   activeIndicators = [],
   volumeCompare = { enabled: true, days: 1 },
+  wyckoffNodes,
+  wyckoffIntervals,
+  onWyckoffClick,
+  selectedEventDate,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<ECharts | null>(null)
@@ -824,6 +859,8 @@ export function EChartsCandlestick({
   dataRef.current = data
   const onDateClickRef = useRef(onDateClick)
   onDateClickRef.current = onDateClick
+  const onWyckoffClickRef = useRef(onWyckoffClick)
+  onWyckoffClickRef.current = onWyckoffClick
   const onPriceDoubleClickRef = useRef(onPriceDoubleClick)
   onPriceDoubleClickRef.current = onPriceDoubleClick
   // 主题: buildOption/信息栏内部通过 CT() 动态取调色板, 这里只负责切换时触发重建
@@ -1020,6 +1057,18 @@ export function EChartsCandlestick({
     })
 
     chart.on('click', (params: any) => {
+      if (params.seriesId === 'wyckoff-events' && params.data?.node) {
+        const node = params.data.node as WyckoffNode
+        const index = dataRef.current.findIndex(row => row.date === node.date)
+        if (index >= 0) {
+          infoIdxRef.current = index
+          triggerInfoBarUpdate()
+          chart.dispatchAction({ type: 'updateAxisPointer', x: chart.convertToPixel({ xAxisIndex: 0 }, node.date) })
+          chart.dispatchAction({ type: 'highlight', seriesName: 'K', dataIndex: index })
+        }
+        onWyckoffClickRef.current?.(node)
+        return
+      }
       if (params.componentType === 'markPoint' && params.name) {
         onDateClickRef.current?.(params.name)
         return
@@ -1159,6 +1208,9 @@ export function EChartsCandlestick({
       infoIdxRef.current,
       linkedPrice,
       volumeCompare,
+      wyckoffNodes,
+      wyckoffIntervals,
+      selectedEventDate,
     )
 
     chart.setOption(option, true)
@@ -1176,7 +1228,7 @@ export function EChartsCandlestick({
     if (infoEl) {
       infoEl.innerHTML = getInfoBarHTML()
     }
-  }, [data, markers, ranges, priceLines, linkedPrice, showMA, showMarkersProp, activeIndicators, volumeCompare, chartHeight, dates, dateIndexMap, initialZoom, getInfoBarHTML, theme])
+  }, [data, markers, ranges, priceLines, linkedPrice, showMA, showMarkersProp, activeIndicators, volumeCompare, wyckoffNodes, wyckoffIntervals, selectedEventDate, chartHeight, dates, dateIndexMap, initialZoom, getInfoBarHTML, theme])
 
   // 渲染信息栏容器 (内容由 JS 直接写入)
   const initialHTML = useMemo(() => {

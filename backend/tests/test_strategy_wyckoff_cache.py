@@ -74,3 +74,18 @@ def test_wyckoff_chart_uses_frozen_range_for_v2_only_signal(monkeypatch, tmp_pat
     assert payload["layers"] == {"l1": True, "l2": False, "l3": False}
     assert payload["trading_range"]["support"] == 10.0
     assert payload["trading_range"]["mid"] == 11.0
+
+
+def test_wyckoff_chart_preserves_spring_milestone_dates(monkeypatch, tmp_path):
+    event = {
+        "event_type": "SPRING_NEUTRAL", "state": "SPRING_CONFIRMED",
+        "detected_at": "2026-11-23", "test_candidate_at": "2026-11-25",
+        "tested_at": None, "confirmed_at": "2026-11-27",
+    }
+    monkeypatch.setattr(strategy_api.strategy_cache, "read_cache", lambda *_args: {
+        "as_of": "2026-11-27", "results": {"wyckoff_funnel": {
+            "rows": [{"symbol": "001232.SZ", "wyckoff_v2_events": [event]}],
+        }},
+    })
+    payload = strategy_api.get_wyckoff_chart_data("001232.SZ", _request(tmp_path))
+    assert payload["v2_events"] == [event]

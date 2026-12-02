@@ -364,6 +364,18 @@ def get_wyckoff_chart_data(symbol: str, request: Request):
     }
 
 
+@router.get("/wyckoff/{symbol}/timeline")
+def get_wyckoff_timeline(symbol: str, request: Request, as_of: date, history_start: date | None = None):
+    from app.services.wyckoff_chart import build_wyckoff_timeline
+
+    repo = request.app.state.repo
+    if repo.resolve_asset_type(symbol) != "stock":
+        raise HTTPException(status_code=422, detail="Wyckoff 事件轨道仅支持股票日线")
+    if history_start is not None and (history_start > as_of or (as_of - history_start).days > 800):
+        raise HTTPException(status_code=422, detail="历史窗口须在截止日前 800 个自然日以内")
+    return _safe(build_wyckoff_timeline(repo, symbol.strip(), as_of, history_start))
+
+
 @router.get("")
 def list_strategies(
     request: Request,
@@ -456,6 +468,10 @@ def run_strategy(req: RunRequest, request: Request):
             logger.exception("Wyckoff research snapshot capture failed")
             result.evidence["research_snapshot"] = {"status": "capture_failed"}
         strategy_cache.write_cache(data_dir, str(as_of), {req.strategy_id: _safe(asdict(result))})
+        if req.asset_type == "stock" and req.timeframe == "1d" and not req.pool and as_of == svc.latest_date():
+            from app.api.screener import _update_wyckoff_watchlist
+
+            _update_wyckoff_watchlist(data_dir, as_of, _safe(asdict(result)))
 
     return _safe(asdict(result))
 
@@ -512,6 +528,10 @@ def run_all(req: RunAllRequest, request: Request):
             except Exception:
                 logger.exception("Wyckoff research snapshot capture failed")
                 result.evidence["research_snapshot"] = {"status": "capture_failed"}
+            if req.asset_type == "stock" and req.timeframe == "1d" and as_of == svc.latest_date():
+                from app.api.screener import _update_wyckoff_watchlist
+
+                _update_wyckoff_watchlist(data_dir, as_of, _safe(asdict(result)))
         results[sid] = {"total": result.total, "as_of": str(as_of)}
 
     return {"as_of": str(as_of), "results": results}
